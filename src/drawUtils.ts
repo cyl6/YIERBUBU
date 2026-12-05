@@ -53,6 +53,26 @@ export function oval(
   ctx.fill();
 }
 
+export function roundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number, y: number, width: number, height: number, radius: number,
+): void {
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, width, height, radius);
+    return;
+  }
+
+  const right = x + width;
+  const bottom = y + height;
+  const r = Math.min(radius, width / 2, height / 2);
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(right, y, right, bottom, r);
+  ctx.arcTo(right, bottom, x, bottom, r);
+  ctx.arcTo(x, bottom, x, y, r);
+  ctx.arcTo(x, y, right, y, r);
+  ctx.closePath();
+}
+
 // 裁掉键盘后沿（略向右下倾斜的透视线）以下的区域。
 export function clipAboveKeyboard(ctx: CanvasRenderingContext2D, extraY = 0): void {
   const yAt = (x: number) => 350 + (x - 328) * 0.047 + extraY;

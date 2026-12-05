@@ -61,6 +61,10 @@
           </section>
         </fieldset>
         <p role="status" id="settings-status" hidden></p>
+        <div id="settings-storage-error" hidden>
+          <p role="status" id="settings-storage-status">改动已生效，但暂时无法保存。重启后可能恢复旧设置。</p>
+          <button type="button" id="retry-settings-save">重试保存</button>
+        </div>
       </form>
     </main>
     <script type="module" src="/src/settings.ts"></script>

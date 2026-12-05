@@ -174,7 +174,8 @@ h2 {
   }
 }
 
-#macos-input button {
+#macos-input button,
+#retry-settings-save {
   padding: 4px 10px;
   border: 1px solid #e3d4cd;
   border-radius: 7px;
@@ -189,7 +190,12 @@ h2 {
   font-size: 13px;
 }
 
-#settings-status {
+#settings-status,
+#settings-storage-status {
   margin: 12px 0 0;
   color: #9c322e;
+}
+
+#retry-settings-save {
+  margin-top: 8px;
 }

@@ -25,6 +25,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             desktop::get_pet_settings,
             desktop::set_pet_preference,
+            desktop::retry_pet_settings_save,
             desktop::open_pet_settings,
             desktop::open_pet_menu,
             #[cfg(any(windows, target_os = "macos"))]

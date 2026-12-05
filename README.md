@@ -199,6 +199,10 @@ src-tauri/target/release/bundle/nsis/YIERBUBU_<版本>_x64-setup.exe
 
 </details>
 
+### 回归检查
+
+首次运行浏览器测试前执行 `npx playwright install chromium`，然后运行 `npm test`。桌面端配置读写可用 `cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol` 验证，此命令需要先执行 `npm run build`。
+
 ---
 
 ## 📄 开源协议

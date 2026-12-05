@@ -2,7 +2,7 @@ import {
   bearToScene, bubuHead, bubuHeadStrokeClip, bubuHeadWhileRubbing, collar, colors, drawSceneChair, ink, outlineWidth,
   smile, drawWorkstation, type Character, type Workstation,
 } from './bearScene';
-import { bell, clamp, clipAboveKeyboard, easeInCubic, easeOutBack, easeOutCubic, mix, oval, smoothStep } from './drawUtils';
+import { bell, clamp, clipAboveKeyboard, easeInCubic, easeOutBack, easeOutCubic, mix, oval, roundedRect, smoothStep } from './drawUtils';
 
 // 还原 681.gif（一二）与 682.gif（布布）的 24 帧「粗现」节奏（0–2300ms），
 // 再在 2300–3000ms 平滑过渡到正常 3/4 坐姿待机。
@@ -526,8 +526,8 @@ export function drawEntrance(
     ctx.stroke();
   } else if (pose.eyeMode === 'blink') {
     ctx.beginPath();
-    ctx.roundRect(76.5, leftEyeY - 1.8, 16, 3.6, 1.8);
-    ctx.roundRect(129.5, rightEyeY - 1.8, 16, 3.6, 1.8);
+    roundedRect(ctx, 76.5, leftEyeY - 1.8, 16, 3.6, 1.8);
+    roundedRect(ctx, 129.5, rightEyeY - 1.8, 16, 3.6, 1.8);
     ctx.fill();
   } else {
     oval(ctx, 84.5, leftEyeY, mix(7, 6.9, pose.sideMix), 7.2);

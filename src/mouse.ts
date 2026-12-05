@@ -1,4 +1,5 @@
 import { keyboardDepthAngle } from './keyboard';
+import { roundedRect } from './drawUtils';
 
 export interface MousePosition {
   x: number;
@@ -43,7 +44,7 @@ export function drawMouse(ctx: CanvasRenderingContext2D, position: MousePosition
   ctx.lineWidth = 1.6;
   ctx.stroke(buttons);
   ctx.beginPath();
-  ctx.roundRect(-3, -24, 6, 12, 3);
+  roundedRect(ctx, -3, -24, 6, 12, 3);
   ctx.fillStyle = '#fffdf6';
   ctx.fill();
   ctx.stroke();

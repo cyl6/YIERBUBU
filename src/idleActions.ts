@@ -1,18 +1,12 @@
 import type { Character } from './bearScene';
 import {
-  bell, clamp, clipAboveKeyboard, easeInCubic, easeInOutCubic, easeOutBack, easeOutCubic, mix, oval, plateau, smoothStep,
+  bell, clamp, clipAboveKeyboard, easeInCubic, easeInOutCubic, easeOutBack, easeOutCubic, mix, oval, plateau, roundedRect, smoothStep,
 } from './drawUtils';
 
 export type DeskIdleKind = 'phone' | 'tea' | 'boba' | 'sleep';
 export type IdleKind = 'fishing' | DeskIdleKind;
 
-export const idleDelayMs = 2 * 60_000;
-export const deepSleepIdleMs = 8 * 60_000;
 export const deskIdleFrameMs = 33;
-export const shortIdleMinMs = 25_000;
-export const shortIdleMaxMs = 45_000;
-export const shortIdleTriggerChance = 0.35;
-export const shortIdleCooldownMs = 3 * 60_000;
 
 const phoneEnterMs = 1_650;
 const phoneExitMs = 650;
@@ -35,11 +29,6 @@ export const deskIdleEnterMs: Record<DeskIdleKind, number> = {
   boba: bobaEnterMs,
   sleep: sleepEnterMs,
 };
-
-export function isLateNight(now = new Date()): boolean {
-  const hour = now.getHours();
-  return hour >= 23 || hour < 5;
-}
 
 export interface PhonePose {
   hunch: number;
@@ -742,7 +731,7 @@ export function drawPhoneAndPaws(
   const pw = 60;
   const ph = 31;
   ctx.beginPath();
-  ctx.roundRect(-pw / 2, -ph / 2, pw, ph, 5.5);
+  roundedRect(ctx, -pw / 2, -ph / 2, pw, ph, 5.5);
   ctx.fillStyle = '#96dbf8';
   ctx.fill();
   ctx.lineWidth = 3.5;
@@ -750,7 +739,7 @@ export function drawPhoneAndPaws(
 
   ctx.save();
   ctx.beginPath();
-  ctx.roundRect(-pw / 2 + 2.5, -ph / 2 + 2.5, pw - 5, 5.5, 3);
+  roundedRect(ctx, -pw / 2 + 2.5, -ph / 2 + 2.5, pw - 5, 5.5, 3);
   ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
   ctx.fill();
   ctx.restore();
@@ -881,7 +870,7 @@ export function drawMorphEye(ctx: CanvasRenderingContext2D, cx: number, cy: numb
   ctx.fillStyle = ink;
   if (open <= 0.04) {
     ctx.beginPath();
-    ctx.roundRect(cx - 8.2, cy - 1.7, 16.4, 3.4, 1.7);
+    roundedRect(ctx, cx - 8.2, cy - 1.7, 16.4, 3.4, 1.7);
     ctx.fill();
     return;
   }
@@ -1011,7 +1000,7 @@ export function drawTeaEye(ctx: CanvasRenderingContext2D, cx: number, cy: number
   const rx = mix(7, 8.6, dash);
   const ry = mix(7.2, 2.7, dash);
   ctx.beginPath();
-  ctx.roundRect(-rx, -ry, rx * 2, ry * 2, ry);
+  roundedRect(ctx, -rx, -ry, rx * 2, ry * 2, ry);
   ctx.fill();
   ctx.restore();
 }
@@ -1359,7 +1348,7 @@ export function drawBobaEye(ctx: CanvasRenderingContext2D, cx: number, cy: numbe
   const eyeY = cy - suck * 0.9;
   if (blink > 0.4) {
     ctx.beginPath();
-    ctx.roundRect(cx - 7.8, eyeY - 1.6, 15.6, 3.2, 1.6);
+    roundedRect(ctx, cx - 7.8, eyeY - 1.6, 15.6, 3.2, 1.6);
     ctx.fill();
     return;
   }
@@ -1494,7 +1483,7 @@ export function drawBobaCupAndArms(
       // 杯壁高光。
       ctx.fillStyle = 'rgba(255, 255, 255, 0.34)';
       ctx.beginPath();
-      ctx.roundRect(-topHW + 3.2, bodyTop + 2.5, 3.2, 24, 1.6);
+      roundedRect(ctx, -topHW + 3.2, bodyTop + 2.5, 3.2, 24, 1.6);
       ctx.fill();
       ctx.restore();
 
@@ -1506,7 +1495,7 @@ export function drawBobaCupAndArms(
       const lidW = topHW * 2 + 5.5;
       const lidH = 6.2;
       ctx.beginPath();
-      ctx.roundRect(-lidW / 2, bodyTop - lidH + 0.5, lidW, lidH, 3.0);
+      roundedRect(ctx, -lidW / 2, bodyTop - lidH + 0.5, lidW, lidH, 3.0);
       ctx.fillStyle = '#ffffff';
       ctx.fill();
       ctx.strokeStyle = ink;

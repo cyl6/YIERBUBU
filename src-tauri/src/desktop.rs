@@ -7,8 +7,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    async_runtime::{self, JoinHandle},
-    App, AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, State, WebviewWindow,
+    async_runtime, App, AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, State, WebviewWindow,
     WebviewWindowBuilder,
 };
 #[cfg(windows)]
@@ -17,12 +16,15 @@ use tauri::{
     tray::TrayIcon,
 };
 use tauri_plugin_autostart::ManagerExt;
+use tokio::time::{sleep_until, Instant};
 
 #[cfg(target_os = "macos")]
 use crate::pet_input::macos::{self, InputStatus};
 
 const SCALE_RANGE: std::ops::RangeInclusive<u16> = 25..=150;
 const OPACITY_RANGE: std::ops::RangeInclusive<u16> = 10..=100;
+const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(250);
+const SETTINGS_SAVE_FAILED_EVENT: &str = "pet-settings-save-failed";
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 pub enum Character {
@@ -85,7 +87,9 @@ struct SavedSettings {
 struct SettingsFile {
     path: PathBuf,
     saved: SavedSettings,
-    pending_save: Option<JoinHandle<()>>,
+    dirty: bool,
+    save_failed: bool,
+    save_due_at: Option<Instant>,
 }
 
 impl SettingsFile {
@@ -111,11 +115,13 @@ impl SettingsFile {
         Self {
             path,
             saved,
-            pending_save: None,
+            dirty: false,
+            save_failed: false,
+            save_due_at: None,
         }
     }
 
-    fn save(&self) -> io::Result<()> {
+    fn save(&mut self) -> io::Result<()> {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory)?;
         }
@@ -123,7 +129,16 @@ impl SettingsFile {
             .path
             .with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&temp, serde_json::to_vec(&self.saved)?)?;
-        fs::rename(&temp, &self.path)
+        fs::rename(&temp, &self.path)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.dirty {
+            self.save()?;
+        }
+        Ok(())
     }
 }
 
@@ -171,6 +186,7 @@ pub struct PetSettings {
     preferences: Preferences,
     input_enabled: bool,
     autostart: bool,
+    save_failed: bool,
     #[cfg(target_os = "macos")]
     macos_input: InputStatus,
 }
@@ -182,10 +198,15 @@ pub fn get_pet_settings(app: AppHandle, desktop: State<'_, Desktop>) -> PetSetti
         let paused = desktop.file.lock().unwrap().saved.macos_input_paused;
         macos::sync(&app, paused)
     };
+    let (preferences, save_failed) = {
+        let file = desktop.file.lock().unwrap();
+        (file.saved.preferences, file.save_failed)
+    };
     PetSettings {
-        preferences: desktop.file.lock().unwrap().saved.preferences,
+        preferences,
         input_enabled: desktop.input_enabled(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        save_failed,
         #[cfg(target_os = "macos")]
         macos_input,
     }
@@ -212,9 +233,7 @@ pub fn set_macos_input(
                 file.saved.macos_input_paused = previous;
                 return Err(error.to_string());
             }
-            if let Some(task) = file.pending_save.take() {
-                task.abort();
-            }
+            report_settings_save(app, &mut file, false);
         }
     }
     if enabled {
@@ -274,16 +293,13 @@ pub fn set_pet_preference(
         PreferenceChange::DevicesFacePet(value) => file.saved.preferences.devices_face_pet = value,
         PreferenceChange::Autostart(_) => unreachable!(),
     }
+    file.dirty = true;
     let preferences = file.saved.preferences;
-    let saved = if matches!(change, PreferenceChange::Scale(_) | PreferenceChange::Opacity(_)) {
+    if matches!(change, PreferenceChange::Scale(_) | PreferenceChange::Opacity(_)) {
         schedule_settings_save(&app, &mut file);
-        Ok(())
     } else {
-        if let Some(task) = file.pending_save.take() {
-            task.abort();
-        }
-        file.save()
-    };
+        log_settings_save(&app, &mut file);
+    }
     drop(file);
     if matches!(
         change,
@@ -296,7 +312,19 @@ pub fn set_pet_preference(
             .emit("pet-preferences", preferences)
             .map_err(|error| error.to_string())?;
     }
-    saved.map_err(|error| error.to_string())
+    Ok(())
+}
+
+#[tauri::command]
+pub fn retry_pet_settings_save(
+    window: WebviewWindow,
+    desktop: State<'_, Desktop>,
+) -> Result<(), String> {
+    if window.label() != "settings" {
+        return Err("请从桌宠设置重试保存".into());
+    }
+    persist_settings(window.app_handle(), &mut desktop.file.lock().unwrap())
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -536,18 +564,31 @@ pub fn remember_position(app: &AppHandle, at: PhysicalPosition<i32>) {
         return;
     }
     file.saved.position = Some(position);
+    file.dirty = true;
     schedule_settings_save(app, &mut file);
 }
 
 fn schedule_settings_save(app: &AppHandle, file: &mut SettingsFile) {
-    if let Some(task) = file.pending_save.take() {
-        task.abort();
+    let mut deadline = Instant::now() + SETTINGS_SAVE_DELAY;
+    if file.save_due_at.replace(deadline).is_some() {
+        return;
     }
     let app = app.clone();
-    file.pending_save = Some(async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        flush_settings(&app);
-    }));
+    async_runtime::spawn(async move {
+        loop {
+            sleep_until(deadline).await;
+            let desktop = app.state::<Desktop>();
+            let mut file = desktop.file.lock().unwrap();
+            // A newer drag or slider value can extend the delay while this task is asleep.
+            if let Some(next) = file.save_due_at.filter(|next| *next > Instant::now()) {
+                deadline = next;
+                continue;
+            }
+            file.save_due_at = None;
+            log_settings_save(&app, &mut file);
+            break;
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -579,12 +620,25 @@ pub fn focus_existing(app: &AppHandle) {
 
 pub fn flush_settings(app: &AppHandle) {
     if let Some(desktop) = app.try_state::<Desktop>() {
-        let mut file = desktop.file.lock().unwrap();
-        if file.pending_save.take().is_some() {
-            if let Err(error) = file.save() {
-                eprintln!("failed to save pet settings: {error}");
-            }
-        }
+        log_settings_save(app, &mut desktop.file.lock().unwrap());
+    }
+}
+
+fn log_settings_save(app: &AppHandle, file: &mut SettingsFile) {
+    if let Err(error) = persist_settings(app, file) {
+        eprintln!("failed to save pet settings: {error}");
+    }
+}
+
+fn persist_settings(app: &AppHandle, file: &mut SettingsFile) -> io::Result<()> {
+    let result = file.flush();
+    report_settings_save(app, file, result.is_err());
+    result
+}
+
+fn report_settings_save(app: &AppHandle, file: &mut SettingsFile, failed: bool) {
+    if std::mem::replace(&mut file.save_failed, failed) != failed {
+        let _ = app.emit_to("settings", SETTINGS_SAVE_FAILED_EVENT, failed);
     }
 }
 
@@ -839,4 +893,48 @@ pub fn close_pet_menu(window: WebviewWindow, action: Option<MenuAction>) -> Resu
         run_menu_action(window.app_handle(), action)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn failed_save_preserves_previous_settings_and_retries_latest_values() -> io::Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "yierbubu-settings-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory)?;
+        let path = directory.join("desktop.json");
+        fs::write(
+            &path,
+            r#"{"preferences":{"scale":75},"position":{"x":-200,"y":40}}"#,
+        )?;
+
+        let mut file = SettingsFile::load(path.clone());
+        assert_eq!(file.saved.preferences.opacity, 100);
+        file.saved.preferences.scale = 125;
+        file.saved.preferences.opacity = 55;
+        file.dirty = true;
+
+        let temporary_path = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::create_dir(&temporary_path)?;
+        assert!(file.flush().is_err());
+        assert!(file.dirty);
+        assert_eq!(SettingsFile::load(path.clone()).saved.preferences.scale, 75);
+
+        fs::remove_dir(&temporary_path)?;
+        file.flush()?;
+        assert!(!file.dirty);
+        let reloaded = SettingsFile::load(path);
+        assert_eq!(reloaded.saved.preferences.scale, 125);
+        assert_eq!(reloaded.saved.preferences.opacity, 55);
+        assert!(reloaded.saved.position == Some(Position { x: -200, y: 40 }));
+
+        fs::remove_file(reloaded.path)?;
+        fs::remove_dir(directory)
+    }
 }

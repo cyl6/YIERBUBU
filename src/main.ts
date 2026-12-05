@@ -5,13 +5,12 @@ import { drawBearScene, drawSceneChair, scene, type Character, type HeadHitArea,
 import { drawFishingFrame, fishingEntryFrame, fishingFrameMs, fishingFramesReady } from './fishing';
 import { easeInOut, fishingChairMotion, fishingEnterMs, fishingHandoff } from './fishingChairMotion';
 import {
-  bobaDurationMs, deepSleepIdleMs, deskIdleEnterMs, deskIdleExitPoseAt, deskIdleFrameMs, deskIdlePoseAt, idleDelayMs,
-  isLateNight, shortIdleCooldownMs, teaDurationMs, shortIdleMaxMs, shortIdleMinMs, shortIdleTriggerChance, type DeskIdlePose,
-  type IdleKind,
+  bobaDurationMs, deskIdleEnterMs, deskIdleExitPoseAt, deskIdleFrameMs, deskIdlePoseAt, teaDurationMs, type DeskIdlePose, type IdleKind,
 } from './idleActions';
+import { idleDelayMs, shortIdleCooldownMs, shortIdleMaxMs, shortIdleMinMs, shortIdleTriggerChance, sleepWaitMs } from './idleTiming';
 import { characterSwitchMs, drawCharacterSwitch, switchSpritesReady } from './characterSwitch';
 import { drawEntrance, entranceMs } from './entrance';
-import { drawExit, exitMs, redrawWhenExitLoads } from './exit';
+import { drawExit, exitMs, preloadExitFrames, readyExitFrames } from './exit';
 import { redrawWhenChairLoads } from './swivelChair';
 import { seatedReferenceReady } from './chairLimbs';
 import { showKeyProjection } from './keyProjection';
@@ -229,7 +228,8 @@ async function startBearScene(
   let gazeKey: KeyPlacement | undefined;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   let entranceStartedAt: number | null = reducedMotion.matches || document.hidden ? null : performance.now();
-  let exitStartedAt: number | null = null;
+  let exitAnimation: { startedAt: number; frames?: HTMLImageElement } | null = null;
+  let exitPreloadQueued = false;
   const inputs = new Map<string, KeyMotion>();
   const motions = new Map<KeyPlacement, KeyMotion>();
   const left: HandMotion = { target: null, pose: null, from: null, travel: 1 };
@@ -303,7 +303,7 @@ async function startBearScene(
 
   function pickLongIdle(now: number): IdleKind {
     // 深夜（23:00–05:00）满 2 分钟或持续无操作满 8 分钟直接趴睡；常规时段在摸鱼与偷偷玩手机间轮换。
-    if (isLateNight() || now - lastActivityAt >= deepSleepIdleMs) return 'sleep';
+    if (sleepWaitMs(now - lastActivityAt, new Date()) === 0) return 'sleep';
     const next: LongIdleKind = lastLongIdle
       ? (lastLongIdle === 'fishing' ? 'phone' : 'fishing')
       : (Math.random() < 0.5 ? 'fishing' : 'phone');
@@ -358,7 +358,7 @@ async function startBearScene(
     window.clearTimeout(idleTimer);
     idleTimer = undefined;
     idleTimerAt = Infinity;
-    if (document.hidden || !inputEnabled || entranceStartedAt !== null || exitStartedAt !== null) return;
+    if (document.hidden || !inputEnabled || entranceStartedAt !== null || exitAnimation) return;
 
     if (!activeIdle) {
       if (pendingSleep || idleExit) return;
@@ -386,15 +386,15 @@ async function startBearScene(
       return;
     }
 
-    const deepSleepRemaining = activeIdle.kind !== 'sleep' ? lastActivityAt + deepSleepIdleMs - now : Infinity;
-    if (deepSleepRemaining <= 0) {
+    const sleepRemaining = activeIdle.kind === 'sleep' ? Infinity : sleepWaitMs(now - lastActivityAt, new Date());
+    if (sleepRemaining <= 0) {
       beginIdleExit(now, true);
       scheduleMotion();
       return;
     }
 
     if (reducedMotion.matches) {
-      if (Number.isFinite(deepSleepRemaining)) armIdleTimer(now, deepSleepRemaining);
+      if (Number.isFinite(sleepRemaining)) armIdleTimer(now, sleepRemaining);
       return;
     }
 
@@ -406,18 +406,18 @@ async function startBearScene(
       : activeIdle.kind === 'fishing'
         ? fishingFrameMs - (elapsed - fishingCycleStartMs + fishingEntryOffsetMs) % fishingFrameMs
         : deskIdleFrameMs;
-    armIdleTimer(now, Math.min(wait, deepSleepRemaining));
+    armIdleTimer(now, Math.min(wait, sleepRemaining));
   }
 
   function render(): void {
     const now = performance.now();
     ctx.setTransform(canvas.width / scene.width, 0, 0, canvas.height / scene.height, 0, 0);
     ctx.clearRect(0, 0, scene.width, scene.height);
-    if (exitStartedAt !== null) {
-      const elapsed = Math.min(now - exitStartedAt, exitMs);
+    if (exitAnimation) {
+      const elapsed = Math.min(now - exitAnimation.startedAt, exitMs);
       headHitArea = null;
       fishingFrameVisible = false;
-      drawExit(ctx, elapsed, character, workstation);
+      drawExit(ctx, elapsed, character, workstation, exitAnimation.frames, reducedMotion.matches);
       return;
     }
     if (entranceStartedAt !== null) {
@@ -485,11 +485,25 @@ async function startBearScene(
   }
 
   function updateSceneLabel(): void {
-    const label = exitStartedAt !== null ? `${character}正在蹬桌下班`
+    const label = exitAnimation ? `${character}正在蹬桌下班`
       : entranceStartedAt !== null ? `${character}正在从键盘后粗现`
       : characterSwitch ? `${character}正在交接给${characterSwitch.to}`
       : activeIdle === null ? `${character}坐在键盘和鼠标前` : `${character}${idleDescriptions[activeIdle.kind]}`;
     canvas.setAttribute('aria-label', label);
+  }
+
+  function scheduleExitPreload(): void {
+    if (!petWindow || exitPreloadQueued || entranceStartedAt !== null || exitAnimation || document.hidden) return;
+    exitPreloadQueued = true;
+    const preload = () => {
+      if (exitAnimation || document.hidden) {
+        exitPreloadQueued = false;
+        return;
+      }
+      preloadExitFrames();
+    };
+    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(preload, { timeout: 1_500 });
+    else window.setTimeout(preload, 500);
   }
 
   // 出场动画只在这里结束：播完、切换角色、窗口隐藏或开启「减少动态效果」时。
@@ -498,6 +512,7 @@ async function startBearScene(
     entranceStartedAt = null;
     lastActivityAt = now;
     updateSceneLabel();
+    scheduleExitPreload();
   }
 
   function updateCharacterSwitch(now: number, canStart: boolean): void {
@@ -530,7 +545,7 @@ async function startBearScene(
     window.clearTimeout(idleTimer);
     idleTimer = undefined;
     idleTimerAt = Infinity;
-    if (document.hidden || !inputEnabled || entranceStartedAt !== null || exitStartedAt !== null) return;
+    if (document.hidden || !inputEnabled || entranceStartedAt !== null || exitAnimation) return;
 
     const now = performance.now();
     if (activeIdle === null) {
@@ -679,7 +694,10 @@ async function startBearScene(
     const handsMoving = updateScene(seconds);
     const idleEntering = !document.hidden && activeIdle !== null
       && time - activeIdle.startedAt < idleEnterDuration(activeIdle.kind);
-    if (keysMoving || handsMoving || sweat || idleExit || idleEntering || pendingSleep || characterSwitch || entranceStartedAt !== null || (exitStartedAt !== null && performance.now() - exitStartedAt < exitMs)) {
+    const needsFrame = exitAnimation
+      ? time - exitAnimation.startedAt < exitMs
+      : keysMoving || handsMoving || sweat || idleExit || idleEntering || pendingSleep || characterSwitch || entranceStartedAt !== null;
+    if (needsFrame) {
       frameId = requestAnimationFrame(animate);
     }
     else {
@@ -699,7 +717,7 @@ async function startBearScene(
       if (motion.progress === 0) motions.delete(key);
     }
     updateScene(changeKeySeconds, true);
-    if (!reducedMotion.matches && (sweat || idleExit || pendingSleep || characterSwitch || entranceStartedAt !== null || exitStartedAt !== null)) scheduleMotion();
+    if (!reducedMotion.matches && (sweat || idleExit || pendingSleep || characterSwitch || entranceStartedAt !== null || exitAnimation)) scheduleMotion();
   }
 
   function scheduleMotion(): void {
@@ -762,7 +780,7 @@ async function startBearScene(
   }
 
   window.addEventListener('keydown', (event) => {
-    if (!inputEnabled || exitStartedAt !== null) return;
+    if (!inputEnabled || exitAnimation) return;
     recordActivity();
     if (event.target instanceof Element && header.contains(event.target)
       && (event.code === 'Space' || event.code === 'Enter' || event.code.startsWith('Arrow'))) return;
@@ -773,7 +791,7 @@ async function startBearScene(
   });
 
   window.addEventListener('keyup', (event) => {
-    if (!inputEnabled || exitStartedAt !== null) return;
+    if (!inputEnabled || exitAnimation) return;
     recordActivity();
     const source = `key:${event.code}`;
     if (!inputs.has(source)) return;
@@ -893,7 +911,7 @@ async function startBearScene(
   if (!petWindow) canvas.addEventListener('pointerleave', () => canvas.classList.remove('head-rub-hover'));
 
   canvas.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || (event.ctrlKey && navigator.platform.startsWith('Mac')) || exitStartedAt !== null) return;
+    if (event.button !== 0 || (event.ctrlKey && navigator.platform.startsWith('Mac')) || exitAnimation) return;
     if (!inputEnabled) {
       if (event.isPrimary) void petWindow?.startDragging();
       return;
@@ -989,7 +1007,7 @@ async function startBearScene(
     });
     void petWindow.listen<PetAction>('pet-input', ({ payload }) => {
       if (payload.kind === 'reset') nativeMouse = false;
-      if (!inputEnabled || document.hidden || exitStartedAt !== null) return;
+      if (!inputEnabled || document.hidden || exitAnimation) return;
       if (payload.kind !== 'reset') recordActivity();
       if (payload.kind === 'mouse') {
         nativeMouse = true;
@@ -1008,12 +1026,12 @@ async function startBearScene(
       }
     });
     void petWindow.listen('pet-exit', () => {
-      if (exitStartedAt !== null) return;
+      if (exitAnimation) return;
       endEntrance();
       wakeFromIdle();
       resetInput();
       projectionLayer.replaceChildren();
-      exitStartedAt = performance.now();
+      exitAnimation = { startedAt: performance.now(), frames: readyExitFrames() };
       updateSceneLabel();
       scheduleMotion();
     });
@@ -1024,20 +1042,25 @@ async function startBearScene(
       endEntrance();
       resetInput();
       projectionLayer.replaceChildren();
-    }
+    } else scheduleExitPreload();
     updateIdleScene();
   });
-  reducedMotion.addEventListener('change', () => {
+  const onMotionPreferenceChange = () => {
     projectionLayer.replaceChildren();
     finishMotion();
-    if (activeIdle !== null || pendingSleep) updateIdleScene();
-  });
-  new ResizeObserver(resizeCanvas).observe(canvas);
+    updateIdleScene();
+  };
+  if (typeof reducedMotion.addEventListener === 'function') {
+    reducedMotion.addEventListener('change', onMotionPreferenceChange);
+  } else {
+    reducedMotion.addListener(onMotionPreferenceChange);
+  }
+  if (typeof ResizeObserver === 'function') new ResizeObserver(resizeCanvas).observe(canvas);
   window.addEventListener('resize', resizeCanvas);
   redrawWhenChairLoads(render);
-  redrawWhenExitLoads(render);
   updateSceneLabel();
   resizeCanvas();
   if (entranceStartedAt !== null) scheduleMotion();
+  scheduleExitPreload();
   updateIdleScene();
 }

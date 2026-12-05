@@ -24,6 +24,7 @@ export interface PetSettings {
   preferences: PetPreferences;
   inputEnabled: boolean;
   autostart: boolean;
+  saveFailed: boolean;
   macosInput?: MacosInputStatus;
 }
 

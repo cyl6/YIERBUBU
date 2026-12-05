@@ -1,5 +1,5 @@
 import { bearToScene, drawBearScene, drawWorkstation, ink, type Character, type Workstation } from './bearScene';
-import { clamp, easeOutCubic, smoothStep } from './drawUtils';
+import { clamp, easeInCubic, easeOutCubic, smoothStep } from './drawUtils';
 import { drawKeyboard } from './keyboard';
 import { drawMouse } from './mouse';
 
@@ -8,8 +8,17 @@ import { drawMouse } from './mouse';
 // 并在 #9 蹬桌瞬间同步触发键盘被蹬走滑动，#10 起以纯矢量笔触绘制「下班」。
 export const exitMs = 2_700;
 
-const frames = new Image();
-frames.src = new URL('./assets/exit-frames.webp', import.meta.url).href;
+let exitFrames: HTMLImageElement | undefined;
+
+export function preloadExitFrames(): void {
+  if (exitFrames) return;
+  exitFrames = new Image();
+  exitFrames.src = new URL('./assets/exit-frames.webp', import.meta.url).href;
+}
+
+export function readyExitFrames(): HTMLImageElement | undefined {
+  if (exitFrames?.complete && exitFrames.naturalWidth > 0) return exitFrames;
+}
 
 // 640×560 高清无损图集（原始 240×210 区域的 8/3 倍超采样重建）：
 // 6 列 × 7 行，前 20 格为一二（#3–#22），后 20 格为布布（#3–#22）。
@@ -29,10 +38,7 @@ const drawHeight = 210 * gifScale;
 const spriteX = 96;
 const spriteY = 2;
 
-const spriteFrame = document.createElement('canvas');
-spriteFrame.width = tileWidth;
-spriteFrame.height = tileHeight;
-const spriteContext = spriteFrame.getContext('2d');
+let spriteContext: CanvasRenderingContext2D | null = null;
 let cachedSlot = -1;
 
 const noRub = { x: 0, y: 0, amount: 0 };
@@ -58,14 +64,6 @@ const xiabanStrokes = new Path2D([
   'M 38.5 128 Q 47 127.5 55.5 127.5',
 ].join(' '));
 
-function exitFramesReady(): boolean {
-  return frames.complete && frames.naturalWidth > 0;
-}
-
-export function redrawWhenExitLoads(render: () => void): void {
-  if (!frames.complete) frames.addEventListener('load', render, { once: true });
-}
-
 function drawTransitionBrows(ctx: CanvasRenderingContext2D): void {
   ctx.save();
   ctx.transform(bearToScene.a, bearToScene.b, bearToScene.c, bearToScene.d, bearToScene.e, bearToScene.f);
@@ -83,11 +81,19 @@ function drawTransitionBrows(ctx: CanvasRenderingContext2D): void {
 
 function drawSpriteFrame(
   ctx: CanvasRenderingContext2D,
+  frames: HTMLImageElement,
   character: Character,
   frameIndex: number,
   rawFrame: number,
 ): void {
-  if (!exitFramesReady() || frameIndex > lastBearFrame || !spriteContext) return;
+  if (frameIndex > lastBearFrame) return;
+  if (!spriteContext) {
+    const canvas = document.createElement('canvas');
+    canvas.width = tileWidth;
+    canvas.height = tileHeight;
+    spriteContext = canvas.getContext('2d');
+    if (!spriteContext) return;
+  }
   const localIndex = clamp(frameIndex - startFrame, 0, slotsPerCharacter - 1);
   const slot = localIndex + (character === '布布' ? slotsPerCharacter : 0);
   if (slot !== cachedSlot) {
@@ -105,7 +111,7 @@ function drawSpriteFrame(
   ctx.save();
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(spriteFrame, spriteX + exitSlideX, spriteY, drawWidth, drawHeight);
+  ctx.drawImage(spriteContext.canvas, spriteX + exitSlideX, spriteY, drawWidth, drawHeight);
   ctx.restore();
 }
 
@@ -177,7 +183,14 @@ export function drawExit(
   elapsedMs: number,
   character: Character,
   workstation: Workstation,
+  frames: HTMLImageElement | undefined,
+  reducedMotion: boolean,
 ): void {
+  if (reducedMotion) {
+    drawBearScene(ctx, null, null, workstation, character, 'left', noRub, null);
+    drawXiabanText(ctx, 11);
+    return;
+  }
   const t = clamp(elapsedMs, 0, exitMs);
 
   if (t < prepMs) {
@@ -195,7 +208,16 @@ export function drawExit(
   const rawFrame = startFrame + (t - prepMs) / frameDurationMs;
   const frameIndex = Math.min(endFrame, Math.floor(rawFrame));
 
-  drawSpriteFrame(ctx, character, frameIndex, rawFrame);
+  if (frames) {
+    drawSpriteFrame(ctx, frames, character, frameIndex, rawFrame);
+  } else if (frameIndex <= lastBearFrame) {
+    // 退出图集尚未加载时，让现有的矢量角色随椅子滑出画面。
+    const slide = easeInCubic((rawFrame - 9) / 8);
+    ctx.save();
+    ctx.translate(440 * slide, 24 * slide + 4 * (1 - smoothStep((rawFrame - startFrame) / 6)));
+    drawBearScene(ctx, null, null, workstation, character, 'left', noRub, null, undefined, 0);
+    ctx.restore();
+  }
   drawXiabanText(ctx, rawFrame);
   drawKickedWorkstation(ctx, rawFrame, character, workstation);
 }

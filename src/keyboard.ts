@@ -1,3 +1,5 @@
+import { roundedRect } from './drawUtils';
+
 type KeyColor = 'base' | 'primary' | 'secondary' | 'accent';
 type Hand = 'left' | 'right';
 export type Facing = 'left' | 'center' | 'right';
@@ -103,7 +105,7 @@ const sceneToKeyboard = projection.inverse();
 const leftHandKeysPerRow = [7, 6, 6, 6, 4];
 // 反向后按画面里的落点分配双爪，键盘中线附近的 7、Y、H、N 由画面右爪按下。
 const rightHandKeysPerReversedRow = [8, 7, 7, 7, 4];
-const positions: KeyPlacement[] = rows.flatMap((row, rowIndex) => {
+const keyRows = rows.map((row, rowIndex) => {
   let startX = padding;
   return row.map(({ units = 1, ...key }, column) => {
     const cellWidth = units * unitWidth;
@@ -125,6 +127,7 @@ const positions: KeyPlacement[] = rows.flatMap((row, rowIndex) => {
     return placement;
   });
 });
+const positions = keyRows.flat();
 const keysByCode = new Map(positions.map(key => [key.code, key]));
 export const aKey = keysByCode.get('KeyA')!;
 keysByCode.set('ControlRight', keysByCode.get('ControlLeft')!);
@@ -163,7 +166,7 @@ function roundedBox(
   fill: string, lineWidth: number,
 ): void {
   ctx.beginPath();
-  ctx.roundRect(x, y, width, height, radius);
+  roundedRect(ctx, x, y, width, height, radius);
   ctx.fillStyle = fill;
   ctx.fill();
   ctx.lineWidth = lineWidth;
@@ -220,24 +223,160 @@ export function createKeycapProjection(key: KeyPlacement, character: keyof typeo
   return { canvas, center, width, light: palette.primary };
 }
 
+type KeyboardCharacter = keyof typeof palettes;
+type KeyboardPalette = (typeof palettes)[KeyboardCharacter];
+
+const deckPad = 2;
+const keyPad = 1.5;
+const cachedWidth = deckWidth + 2 * deckPad;
+const cachedHeight = deckHeight + 6 + 2 * deckPad;
+const cachedRowHeight = keyHeight + capDepth + 2 * keyPad;
+
+interface KeyboardLayer {
+  canvas: HTMLCanvasElement;
+  left: number;
+  top: number;
+}
+
+interface CachedRow {
+  keys: KeyPlacement[];
+  layer: KeyboardLayer;
+}
+
+interface CachedKeyboard {
+  character: KeyboardCharacter;
+  devicesFacePet: boolean;
+  transform: DOMMatrix;
+  frame: KeyboardLayer;
+  resting: KeyboardLayer;
+  rows: CachedRow[];
+}
+
+let cachedKeyboard: CachedKeyboard | undefined;
+
+function applyKeyboardStyle(ctx: CanvasRenderingContext2D, palette: KeyboardPalette): void {
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = palette.ink;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+}
+
+function drawDeck(ctx: CanvasRenderingContext2D, palette: KeyboardPalette): void {
+  roundedBox(ctx, 0, 6, deckWidth, deckHeight, 15, palette.frame, 3.6);
+  roundedBox(ctx, 0, 0, deckWidth, deckHeight, 15, palette.deck, 3.2);
+}
+
+function bakeKeyboardLayer(
+  transform: DOMMatrix, x: number, y: number, width: number, height: number,
+  paint: (ctx: CanvasRenderingContext2D) => void,
+): KeyboardLayer {
+  const corners = [
+    { x, y }, { x: x + width, y }, { x, y: y + height }, { x: x + width, y: y + height },
+  ].map(point => transform.transformPoint(point));
+  const left = Math.floor(Math.min(...corners.map(point => point.x)));
+  const top = Math.floor(Math.min(...corners.map(point => point.y)));
+  const right = Math.ceil(Math.max(...corners.map(point => point.x)));
+  const bottom = Math.ceil(Math.max(...corners.map(point => point.y)));
+  const canvas = document.createElement('canvas');
+  canvas.width = right - left;
+  canvas.height = bottom - top;
+  const ctx = canvas.getContext('2d')!;
+  ctx.setTransform(transform.a, transform.b, transform.c, transform.d, transform.e - left, transform.f - top);
+  paint(ctx);
+  return { canvas, left, top };
+}
+
+function keyboardForTransform(character: KeyboardCharacter, devicesFacePet: boolean, transform: DOMMatrix): CachedKeyboard {
+  if (cachedKeyboard?.character === character && cachedKeyboard.devicesFacePet === devicesFacePet
+      && cachedKeyboard.transform.a === transform.a && cachedKeyboard.transform.d === transform.d) {
+    return cachedKeyboard;
+  }
+
+  // 使用场景的最终像素坐标绘制缓存，合成时避免再次缩放或倾斜键帽。
+  const palette = palettes[character];
+  const frame = bakeKeyboardLayer(transform, -deckPad, -deckPad, cachedWidth, cachedHeight, ctx => {
+    applyKeyboardStyle(ctx, palette);
+    drawDeck(ctx, palette);
+  });
+  const cachedRows = keyRows.map(keys => {
+    const top = keyPosition(keys[0], devicesFacePet).y - keyPad;
+    const layer = bakeKeyboardLayer(transform, 0, top, deckWidth, cachedRowHeight, ctx => {
+      applyKeyboardStyle(ctx, palette);
+      for (const key of keys) drawKeycap(ctx, key, keyPosition(key, devicesFacePet), palette, 0, devicesFacePet);
+    });
+    return { keys, layer };
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = frame.canvas.width;
+  canvas.height = frame.canvas.height;
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(frame.canvas, 0, 0);
+  for (const { layer } of cachedRows) ctx.drawImage(layer.canvas, layer.left - frame.left, layer.top - frame.top);
+  cachedKeyboard = { character, devicesFacePet, transform, frame, resting: { ...frame, canvas }, rows: cachedRows };
+  return cachedKeyboard;
+}
+
+function blitKeyboardLayer(ctx: CanvasRenderingContext2D, layer: KeyboardLayer): void {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(layer.canvas, layer.left, layer.top);
+}
+
+function drawReleasedKeys(
+  ctx: CanvasRenderingContext2D, row: CachedRow, first: number, end: number, devicesFacePet: boolean,
+): void {
+  if (first === end) return;
+  ctx.save();
+  if (first > 0 || end < row.keys.length) {
+    const startKey = row.keys[first];
+    const endKey = row.keys[end - 1];
+    const startX = keyPosition(startKey, devicesFacePet).x;
+    const endX = keyPosition(endKey, devicesFacePet).x;
+    const left = Math.min(startX, endX) - keyPad;
+    const right = Math.max(startX + startKey.width, endX + endKey.width) + keyPad;
+    ctx.beginPath();
+    ctx.rect(left, -deckPad, right - left, cachedHeight);
+    ctx.clip();
+  }
+  blitKeyboardLayer(ctx, row.layer);
+  ctx.restore();
+}
+
 export function drawKeyboard(
-  ctx: CanvasRenderingContext2D, pressDepths: ReadonlyMap<KeyPlacement, number>, character: keyof typeof palettes,
+  ctx: CanvasRenderingContext2D, pressDepths: ReadonlyMap<KeyPlacement, number>, character: KeyboardCharacter,
   devicesFacePet: boolean,
 ): void {
   const palette = palettes[character];
+  const { b, c, e, f } = ctx.getTransform();
   ctx.save();
   ctx.transform(projection.a, projection.b, projection.c, projection.d, projection.e, projection.f);
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = palette.ink;
+  applyKeyboardStyle(ctx, palette);
 
-  roundedBox(ctx, 0, 6, deckWidth, deckHeight, 15, palette.frame, 3.6);
-  roundedBox(ctx, 0, 0, deckWidth, deckHeight, 15, palette.deck, 3.2);
-
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  for (const key of positions) {
-    drawKeycap(ctx, key, keyPosition(key, devicesFacePet), palette, pressDepths.get(key) ?? 0, devicesFacePet);
+  if (ctx.globalAlpha < 1 || b || c || e || f) {
+    // 移动、旋转和淡入淡出可以直接绘制，避免每帧为变动的坐标创建缓存。
+    drawDeck(ctx, palette);
+    for (const key of positions) {
+      drawKeycap(ctx, key, keyPosition(key, devicesFacePet), palette, pressDepths.get(key) ?? 0, devicesFacePet);
+    }
+  } else {
+    const transform = ctx.getTransform();
+    const keyboard = keyboardForTransform(character, devicesFacePet, transform);
+    const resting = pressDepths.size === 0;
+    blitKeyboardLayer(ctx, resting ? keyboard.resting : keyboard.frame);
+    if (!resting) {
+      ctx.setTransform(transform);
+      // 按下的键从所在行的缓存中跳过，避免旧键帽留在下沉后的上方。
+      for (const row of keyboard.rows) {
+        let firstReleased = 0;
+        row.keys.forEach((key, index) => {
+          const depth = pressDepths.get(key);
+          if (!depth) return;
+          drawReleasedKeys(ctx, row, firstReleased, index, devicesFacePet);
+          drawKeycap(ctx, key, keyPosition(key, devicesFacePet), palette, depth, devicesFacePet);
+          firstReleased = index + 1;
+        });
+        drawReleasedKeys(ctx, row, firstReleased, row.keys.length, devicesFacePet);
+      }
+    }
   }
-
   ctx.restore();
 }

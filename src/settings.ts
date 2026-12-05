@@ -4,12 +4,16 @@ import { tauri, type MacosInputStatus, type PetPreferences, type PetSettings, ty
 const form = document.querySelector<HTMLFormElement>('#settings')!;
 const fields = document.querySelector<HTMLFieldSetElement>('#settings-fields')!;
 const status = document.querySelector<HTMLParagraphElement>('#settings-status')!;
+const storageError = document.querySelector<HTMLDivElement>('#settings-storage-error')!;
+const storageStatus = document.querySelector<HTMLParagraphElement>('#settings-storage-status')!;
+const retrySave = document.querySelector<HTMLButtonElement>('#retry-settings-save')!;
 const ranges = (['scale', 'opacity'] as const).map((kind) => ({
   kind,
   input: document.querySelector<HTMLInputElement>(`#pet-${kind}`)!,
   output: document.querySelector<HTMLOutputElement>(`#${kind}-value`)!,
 }));
 const deviceDirection = document.querySelector<HTMLSelectElement>('#device-direction')!;
+const options = [...form.querySelectorAll<HTMLInputElement>('input[type="radio"], input[type="checkbox"]')];
 const macosInput = document.querySelector<HTMLDivElement>('#macos-input')!;
 const macosInputAction = document.querySelector<HTMLButtonElement>('#macos-input-action')!;
 const macosInputStatus = document.querySelector<HTMLParagraphElement>('#macos-input-status')!;
@@ -27,6 +31,23 @@ let macosInputState: MacosInputStatus | undefined;
 let macosInputUpdating = false;
 let macosInputRefreshPending = false;
 let saving = Promise.resolve();
+let storageStatusVersion = 0;
+
+type PreferenceKind = PreferenceChange['kind'];
+type AppliedPreferences = PetPreferences & { autostart: boolean };
+
+const preferenceLabels: Record<PreferenceKind, string> = {
+  character: '角色',
+  scale: '尺寸',
+  opacity: '透明度',
+  alwaysOnTop: '始终置顶',
+  keyProjection: '按键投影',
+  devicesFacePet: '键鼠方向',
+  autostart: '开机自启动',
+};
+const latestChanges = new Map<PreferenceKind, PreferenceChange>();
+const errors = new Map<PreferenceKind | 'load' | 'macosInput', string>();
+let appliedPreferences: AppliedPreferences | undefined;
 
 function displayPercentage(input: HTMLInputElement, output: HTMLOutputElement): void {
   const label = `${input.value}%`;
@@ -34,42 +55,71 @@ function displayPercentage(input: HTMLInputElement, output: HTMLOutputElement): 
   input.setAttribute('aria-valuetext', label);
 }
 
-function displayPreferences(preferences: PetPreferences, autostart: boolean): void {
-  for (const { kind, input, output } of ranges) {
-    input.value = String(preferences[kind]);
-    displayPercentage(input, output);
-  }
-  deviceDirection.value = String(preferences.devicesFacePet);
-  for (const input of form.querySelectorAll<HTMLInputElement>('input[type="radio"], input[type="checkbox"]')) {
-    if (input.name === 'autostart') {
-      input.checked = autostart;
-      continue;
+function displayPreference(kind: PreferenceKind, value: AppliedPreferences[PreferenceKind]): void {
+  const range = ranges.find(range => range.kind === kind);
+  if (range) {
+    range.input.value = String(value);
+    displayPercentage(range.input, range.output);
+  } else if (kind === 'devicesFacePet') {
+    deviceDirection.value = String(value);
+  } else {
+    for (const input of options) {
+      if (input.name === kind) input.checked = input.type === 'radio' ? input.value === String(value) : value === true;
     }
-    const value = preferences[input.name as keyof PetPreferences];
-    input.checked = input.type === 'radio' ? input.value === String(value) : value === true;
   }
 }
 
-function showError(message: string, error?: unknown): void {
+function setError(kind: PreferenceKind | 'load' | 'macosInput', message?: string, error?: unknown): void {
+  if (message) errors.set(kind, message);
+  else errors.delete(kind);
   if (error) console.error(message, error);
-  status.textContent = message;
-  status.hidden = false;
+  status.textContent = [...errors.values()].join(' ');
+  status.hidden = errors.size === 0;
+}
+
+function displayStorageError(failed: boolean): void {
+  storageError.hidden = !failed;
+  if (failed) storageStatus.textContent = '改动已生效，但暂时无法保存。重启后可能恢复旧设置。';
 }
 
 async function loadSettings(): Promise<void> {
   if (!tauri) {
-    showError('请从桌宠打开设置。');
+    setError('load', '请从桌宠打开设置。');
     return;
   }
+  await tauri.window.getCurrentWindow().listen<boolean>('pet-settings-save-failed', ({ payload }) => {
+    storageStatusVersion++;
+    displayStorageError(payload);
+  }).catch(error => console.error('无法监听设置保存状态', error));
+  const storageVersionAtRead = storageStatusVersion;
   try {
-    const { preferences, autostart, macosInput } = await tauri.core.invoke<PetSettings>('get_pet_settings');
-    displayPreferences(preferences, autostart);
+    const { preferences, autostart, macosInput, saveFailed } = await tauri.core.invoke<PetSettings>('get_pet_settings');
+    appliedPreferences = { ...preferences, autostart };
+    for (const kind of Object.keys(preferenceLabels) as PreferenceKind[]) {
+      displayPreference(kind, appliedPreferences[kind]);
+    }
+    if (storageStatusVersion === storageVersionAtRead) displayStorageError(saveFailed);
     displayMacosInput(macosInput);
     fields.disabled = false;
   } catch (error) {
-    showError('读取设置失败。', error);
+    setError('load', '读取设置失败。', error);
   }
 }
+
+retrySave.addEventListener('click', async () => {
+  if (!tauri) return;
+  const storageVersionAtRetry = storageStatusVersion;
+  retrySave.disabled = true;
+  try {
+    await tauri.core.invoke('retry_pet_settings_save');
+    if (storageStatusVersion === storageVersionAtRetry) displayStorageError(false);
+  } catch (error) {
+    console.error('重试保存设置失败', error);
+    storageStatus.textContent = '仍无法保存设置，请稍后重试。';
+  } finally {
+    retrySave.disabled = false;
+  }
+});
 
 function displayMacosInput(state: MacosInputStatus | undefined): void {
   macosInputState = state;
@@ -96,10 +146,10 @@ async function updateMacosInput(enabled?: boolean): Promise<void> {
       displayMacosInput(settings.macosInput);
     } else {
       displayMacosInput(await tauri.core.invoke<MacosInputStatus>('set_macos_input', { enabled }));
-      status.hidden = true;
+      setError('macosInput');
     }
   } catch (error) {
-    showError(refreshing ? '读取键鼠同步状态失败。' : '更新键鼠同步状态失败。', error);
+    setError('macosInput', refreshing ? '读取键鼠同步状态失败。' : '更新键鼠同步状态失败。', error);
   } finally {
     macosInputUpdating = false;
     macosInputAction.disabled = false;
@@ -134,30 +184,42 @@ function preferenceFor(input: EventTarget | null): PreferenceChange | undefined 
 }
 
 async function savePreference(change: PreferenceChange): Promise<void> {
+  if (!tauri || !appliedPreferences) return;
+  const { kind, value } = change;
   try {
-    await tauri?.core.invoke('set_pet_preference', { change });
-    status.hidden = true;
+    await tauri.core.invoke('set_pet_preference', { change });
+    appliedPreferences = { ...appliedPreferences, [kind]: value };
+    setError(kind);
   } catch (error) {
-    showError('保存设置失败。', error);
+    setError(kind, `更新「${preferenceLabels[kind]}」失败。`, error);
+    if (latestChanges.get(kind) !== change) return;
+    try {
+      const { preferences, autostart } = await tauri.core.invoke<PetSettings>('get_pet_settings');
+      appliedPreferences = { ...preferences, autostart };
+    } catch (readError) {
+      console.error('重新读取设置失败', readError);
+    }
+    if (latestChanges.get(kind) === change) displayPreference(kind, appliedPreferences[kind]);
   }
 }
 
 for (const { kind, input, output } of ranges) {
-  let pending: number | undefined;
-  let queued = false;
+  const slider: { pending?: PreferenceChange; queued: boolean } = { queued: false };
   input.addEventListener('input', () => {
     displayPercentage(input, output);
-    pending = input.valueAsNumber;
-    if (queued) return;
-    queued = true;
+    const change: PreferenceChange = { kind, value: input.valueAsNumber };
+    slider.pending = change;
+    latestChanges.set(kind, change);
+    if (slider.queued) return;
+    slider.queued = true;
     saving = saving.then(async () => {
       // 拖动快于设置更新时，跳过中间值，保留最后一次选择。
-      while (pending !== undefined) {
-        const value = pending;
-        pending = undefined;
-        await savePreference({ kind, value });
+      while (slider.pending) {
+        const change = slider.pending;
+        slider.pending = undefined;
+        await savePreference(change);
       }
-      queued = false;
+      slider.queued = false;
     });
   });
 }
@@ -166,6 +228,7 @@ form.addEventListener('submit', (event) => event.preventDefault());
 form.addEventListener('change', (event) => {
   const change = preferenceFor(event.target);
   if (!change) return;
+  latestChanges.set(change.kind, change);
   saving = saving.then(() => savePreference(change));
 });
 
