@@ -14,12 +14,12 @@ import { drawExit, exitMs, preloadExitFrames, readyExitFrames } from './exit';
 import { redrawWhenChairLoads } from './swivelChair';
 import { seatedReferenceReady } from './chairLimbs';
 import { showKeyProjection } from './keyProjection';
-import { tauri, type PetPreferences, type PetSettings } from './desktopApi';
+import { tauri, type PetPreferences, type PetSettings, type PetWindowState } from './desktopApi';
 
 const contactProgress = 0.75;
 const minTapProgress = 0.94;
 const changeKeySeconds = 0.06;
-const mouseIdleDelayMs = 350;
+const mouseIdleDelayMs = 5_000;
 const keyReleaseForMouse = 0.38;
 const headRubRadius = 78;
 const windowDragThreshold = 4;
@@ -29,10 +29,12 @@ const sweatFadeMs = 240;
 const fishingExitMs = 1_340;
 const fishingCycleStartMs = fishingEnterMs * fishingHandoff;
 const fishingEntryOffsetMs = 62;
+const sleepIdleFrameMs = 1_000 / 15;
 
 type PetAction =
   | { kind: 'key' | 'backgroundKey'; code: string; down: boolean }
   | { kind: 'mouse'; dx: number; dy: number }
+  | { kind: 'mouseWheel' }
   | { kind: 'activity' }
   | { kind: 'reset' };
 
@@ -185,12 +187,21 @@ async function startBearScene(
   const stage = canvas.closest<HTMLDivElement>('.scene-stage')!;
   const projectionControl = document.querySelector<HTMLInputElement>('#pet-key-projection')!;
   const projectionLayer = document.querySelector<HTMLDivElement>('#key-projections')!;
+  let windowVisible = true;
   let inputEnabled = true;
   let projectionEnabled = projectionControl.checked;
   const depths = new Map<KeyPlacement, number>();
   const mouse = { ...mouseHome };
   const workstation = { pressDepths: depths, mouse, devicesFacePet: false };
   let character = syncCharacter();
+
+  function sceneIsVisible(): boolean {
+    return windowVisible && !document.hidden;
+  }
+
+  function acceptsInput(): boolean {
+    return inputEnabled && sceneIsVisible() && !exitAnimation;
+  }
 
   function setSceneOpacity(percentage: number): void {
     const opacity = String(percentage / 100);
@@ -201,6 +212,7 @@ async function startBearScene(
     const { core } = tauri;
     try {
       const settings = await core.invoke<PetSettings>('get_pet_settings');
+      windowVisible = settings.visible;
       inputEnabled = settings.inputEnabled;
       character = settings.preferences.character;
       projectionEnabled = settings.preferences.keyProjection;
@@ -227,7 +239,7 @@ async function startBearScene(
   let characterSwitch: { to: Character; startedAt: number } | null = null;
   let gazeKey: KeyPlacement | undefined;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  let entranceStartedAt: number | null = reducedMotion.matches || document.hidden ? null : performance.now();
+  let entranceStartedAt: number | null = reducedMotion.matches || !sceneIsVisible() ? null : performance.now();
   let exitAnimation: { startedAt: number; frames?: HTMLImageElement } | null = null;
   let exitPreloadQueued = false;
   const inputs = new Map<string, KeyMotion>();
@@ -358,7 +370,7 @@ async function startBearScene(
     window.clearTimeout(idleTimer);
     idleTimer = undefined;
     idleTimerAt = Infinity;
-    if (document.hidden || !inputEnabled || entranceStartedAt !== null || exitAnimation) return;
+    if (!acceptsInput() || entranceStartedAt !== null) return;
 
     if (!activeIdle) {
       if (pendingSleep || idleExit) return;
@@ -401,15 +413,17 @@ async function startBearScene(
     const elapsed = now - activeIdle.startedAt;
     const enterMs = idleEnterDuration(activeIdle.kind);
     if (elapsed < enterMs) scheduleMotion();
+    const steadyFrameMs = activeIdle.kind === 'sleep' ? sleepIdleFrameMs : deskIdleFrameMs;
     const wait = elapsed < enterMs
       ? enterMs - elapsed
       : activeIdle.kind === 'fishing'
         ? fishingFrameMs - (elapsed - fishingCycleStartMs + fishingEntryOffsetMs) % fishingFrameMs
-        : deskIdleFrameMs;
+        : steadyFrameMs;
     armIdleTimer(now, Math.min(wait, sleepRemaining));
   }
 
   function render(): void {
+    if (!sceneIsVisible()) return;
     const now = performance.now();
     ctx.setTransform(canvas.width / scene.width, 0, 0, canvas.height / scene.height, 0, 0);
     ctx.clearRect(0, 0, scene.width, scene.height);
@@ -437,7 +451,7 @@ async function startBearScene(
     };
     let fishing = fishingMotionAt(now);
     let deskIdle = currentDeskIdleAt(now);
-    if (!fishing && !deskIdle && !activeIdle && pendingSleep && !characterSwitch && inputEnabled && !document.hidden) {
+    if (!fishing && !deskIdle && !activeIdle && pendingSleep && !characterSwitch && inputEnabled) {
       startIdle('sleep', now);
       fishing = fishingMotionAt(now);
       deskIdle = currentDeskIdleAt(now);
@@ -493,10 +507,10 @@ async function startBearScene(
   }
 
   function scheduleExitPreload(): void {
-    if (!petWindow || exitPreloadQueued || entranceStartedAt !== null || exitAnimation || document.hidden) return;
+    if (!petWindow || exitPreloadQueued || entranceStartedAt !== null || exitAnimation || !sceneIsVisible()) return;
     exitPreloadQueued = true;
     const preload = () => {
-      if (exitAnimation || document.hidden) {
+      if (exitAnimation || !sceneIsVisible()) {
         exitPreloadQueued = false;
         return;
       }
@@ -545,7 +559,7 @@ async function startBearScene(
     window.clearTimeout(idleTimer);
     idleTimer = undefined;
     idleTimerAt = Infinity;
-    if (document.hidden || !inputEnabled || entranceStartedAt !== null || exitAnimation) return;
+    if (!acceptsInput() || entranceStartedAt !== null) return;
 
     const now = performance.now();
     if (activeIdle === null) {
@@ -579,7 +593,7 @@ async function startBearScene(
   }
 
   function recordActivity(): void {
-    if (inputEnabled) wakeFromIdle();
+    if (acceptsInput()) wakeFromIdle();
   }
 
   function wakeFromIdle(): void {
@@ -675,6 +689,10 @@ async function startBearScene(
 
   function animate(time: number): void {
     frameId = null;
+    if (!sceneIsVisible()) {
+      previousTime = 0;
+      return;
+    }
     const seconds = previousTime === 0 ? 1 / 60 : Math.min((time - previousTime) / 1_000, 0.05);
     previousTime = time;
     let keysMoving = false;
@@ -692,15 +710,15 @@ async function startBearScene(
     }
 
     const handsMoving = updateScene(seconds);
-    const idleEntering = !document.hidden && activeIdle !== null
+    const idleEntering = inputEnabled && activeIdle !== null
       && time - activeIdle.startedAt < idleEnterDuration(activeIdle.kind);
     const needsFrame = exitAnimation
       ? time - exitAnimation.startedAt < exitMs
       : keysMoving || handsMoving || sweat || idleExit || idleEntering || pendingSleep || characterSwitch || entranceStartedAt !== null;
     if (needsFrame) {
-      frameId = requestAnimationFrame(animate);
-    }
-    else {
+      // 转入趴睡时，updateScene 可能已经申请了下一帧。
+      requestMotionFrame();
+    } else {
       previousTime = 0;
       if (!activeIdle && !idleExit && !pendingSleep) scheduleIdleTick(performance.now());
     }
@@ -720,9 +738,13 @@ async function startBearScene(
     if (!reducedMotion.matches && (sweat || idleExit || pendingSleep || characterSwitch || entranceStartedAt !== null || exitAnimation)) scheduleMotion();
   }
 
+  function requestMotionFrame(): void {
+    if (frameId === null && sceneIsVisible()) frameId = requestAnimationFrame(animate);
+  }
+
   function scheduleMotion(): void {
     if (reducedMotion.matches) finishMotion();
-    else if (frameId === null) frameId = requestAnimationFrame(animate);
+    else requestMotionFrame();
   }
 
   function updateInput(motion: KeyMotion): void {
@@ -780,7 +802,7 @@ async function startBearScene(
   }
 
   window.addEventListener('keydown', (event) => {
-    if (!inputEnabled || exitAnimation) return;
+    if (!acceptsInput()) return;
     recordActivity();
     if (event.target instanceof Element && header.contains(event.target)
       && (event.code === 'Space' || event.code === 'Enter' || event.code.startsWith('Arrow'))) return;
@@ -791,7 +813,7 @@ async function startBearScene(
   });
 
   window.addEventListener('keyup', (event) => {
-    if (!inputEnabled || exitAnimation) return;
+    if (!acceptsInput()) return;
     recordActivity();
     const source = `key:${event.code}`;
     if (!inputs.has(source)) return;
@@ -805,9 +827,9 @@ async function startBearScene(
     mouseIdleTimer = undefined;
   }
 
-  function moveMouse(deltaX: number, deltaY: number): void {
+  function updateMouseGrip(deltaX = 0, deltaY = 0): void {
     if (headRubGesture) return;
-    if (!keyForMousePaw(true)) {
+    if ((deltaX !== 0 || deltaY !== 0) && !keyForMousePaw(true)) {
       // 换算桌面上的相对位移，在键盘左侧给鼠标留一小块活动范围。
       const dx = deltaX * scene.width / Math.max(1, canvas.clientWidth) * 0.18;
       const dy = deltaY * scene.height / Math.max(1, canvas.clientHeight) * 0.18;
@@ -823,7 +845,7 @@ async function startBearScene(
   }
 
   window.addEventListener('pointermove', (event) => {
-    if (event.pointerType !== 'mouse' || !inputEnabled) return;
+    if (event.pointerType !== 'mouse' || !acceptsInput()) return;
     recordActivity();
     if (headRubGesture?.pointerId === event.pointerId) {
       if ((event.buttons & 1) === 0) {
@@ -853,16 +875,14 @@ async function startBearScene(
     if (nativeMouse) return;
     const next = { x: event.clientX, y: event.clientY };
     if (pointer && next.x === pointer.x && next.y === pointer.y) return;
-    moveMouse(pointer ? next.x - pointer.x : 0, pointer ? next.y - pointer.y : 0);
+    updateMouseGrip(pointer ? next.x - pointer.x : 0, pointer ? next.y - pointer.y : 0);
     pointer = next;
   });
 
   document.documentElement.addEventListener('pointerleave', (event) => {
     if (event.pointerType !== 'mouse') return;
     recordActivity();
-    if (nativeMouse || !pointer) return;
-    resetPointer();
-    scheduleMotion();
+    pointer = null;
   });
 
   function scenePoint(event: PointerEvent): MousePosition {
@@ -911,7 +931,7 @@ async function startBearScene(
   if (!petWindow) canvas.addEventListener('pointerleave', () => canvas.classList.remove('head-rub-hover'));
 
   canvas.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || (event.ctrlKey && navigator.platform.startsWith('Mac')) || exitAnimation) return;
+    if (event.button !== 0 || (event.ctrlKey && navigator.platform.startsWith('Mac')) || exitAnimation || !sceneIsVisible()) return;
     if (!inputEnabled) {
       if (event.isPrimary) void petWindow?.startDragging();
       return;
@@ -949,7 +969,11 @@ async function startBearScene(
   window.addEventListener('pointercancel', endPointer);
   window.addEventListener('pointerdown', recordActivity);
   window.addEventListener('pointerup', recordActivity);
-  window.addEventListener('wheel', recordActivity, { passive: true });
+  window.addEventListener('wheel', (event) => {
+    if (!acceptsInput()) return;
+    recordActivity();
+    if (event.deltaX !== 0 || event.deltaY !== 0 || event.deltaZ !== 0) updateMouseGrip();
+  }, { passive: true });
   canvas.addEventListener('lostpointercapture', (event) => {
     const isGesture = headRubGesture?.pointerId === event.pointerId || pendingKeyTap?.pointerId === event.pointerId;
     if (!isGesture || (event.buttons & 1) === 0) endPointer(event);
@@ -960,7 +984,7 @@ async function startBearScene(
     if (pendingKeyTap) finishKeyTap(!movedPastTap(event, pendingKeyTap.start));
   });
 
-  function resetInput(cancelGestures = true): void {
+  function resetInput({ cancelGestures = true, releaseMouse = true } = {}): void {
     // 失焦清空所有输入来源，防止系统把 keyup 送给其他窗口时留下压住的键。
     inputs.clear();
     motions.clear();
@@ -972,7 +996,8 @@ async function startBearScene(
       finishKeyTap(false);
     }
     canvas.classList.remove('head-rub-hover');
-    resetPointer();
+    if (releaseMouse) resetPointer();
+    else pointer = null;
     if (headRubGesture) {
       scheduleMotion();
     } else {
@@ -981,15 +1006,27 @@ async function startBearScene(
     }
   }
 
-  window.addEventListener('blur', () => resetInput());
+  function updateAvailability(): void {
+    if (!sceneIsVisible() || !inputEnabled) {
+      nativeMouse = false;
+      pendingSleep = false;
+      idleExit = null;
+      endEntrance();
+    }
+    resetInput();
+    projectionLayer.replaceChildren();
+    if (acceptsInput()) wakeFromIdle();
+    scheduleExitPreload();
+    updateIdleScene();
+  }
+
+  window.addEventListener('blur', () => resetInput({ releaseMouse: false }));
   if (petWindow) {
-    void petWindow.listen<boolean>('pet-input-enabled', ({ payload }) => {
-      if (inputEnabled === payload) return;
-      inputEnabled = payload;
-      resetInput();
-      projectionLayer.replaceChildren();
-      if (inputEnabled) wakeFromIdle();
-      updateIdleScene();
+    void petWindow.listen<PetWindowState>('pet-window-state', ({ payload }) => {
+      if (windowVisible === payload.visible && inputEnabled === payload.inputEnabled) return;
+      windowVisible = payload.visible;
+      inputEnabled = payload.inputEnabled;
+      updateAvailability();
     });
     void petWindow.listen<PetPreferences>('pet-preferences', ({ payload }) => {
       setSceneOpacity(payload.opacity);
@@ -1007,11 +1044,14 @@ async function startBearScene(
     });
     void petWindow.listen<PetAction>('pet-input', ({ payload }) => {
       if (payload.kind === 'reset') nativeMouse = false;
-      if (!inputEnabled || document.hidden || exitAnimation) return;
+      if (!acceptsInput()) return;
       if (payload.kind !== 'reset') recordActivity();
       if (payload.kind === 'mouse') {
         nativeMouse = true;
-        moveMouse(payload.dx, payload.dy);
+        if (payload.dx !== 0 || payload.dy !== 0) updateMouseGrip(payload.dx, payload.dy);
+      } else if (payload.kind === 'mouseWheel') {
+        nativeMouse = true;
+        updateMouseGrip();
       } else if (payload.kind === 'reset') {
         resetInput();
       } else if (payload.kind === 'key' || payload.kind === 'backgroundKey') {
@@ -1027,6 +1067,8 @@ async function startBearScene(
     });
     void petWindow.listen('pet-exit', () => {
       if (exitAnimation) return;
+      // 原生窗口会先显示，再通知前端播放退场动画。
+      windowVisible = true;
       endEntrance();
       wakeFromIdle();
       resetInput();
@@ -1035,16 +1077,9 @@ async function startBearScene(
       updateSceneLabel();
       scheduleMotion();
     });
-    window.addEventListener('focus', () => resetInput(false));
+    window.addEventListener('focus', () => resetInput({ cancelGestures: false, releaseMouse: false }));
   }
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      endEntrance();
-      resetInput();
-      projectionLayer.replaceChildren();
-    } else scheduleExitPreload();
-    updateIdleScene();
-  });
+  document.addEventListener('visibilitychange', updateAvailability);
   const onMotionPreferenceChange = () => {
     projectionLayer.replaceChildren();
     finishMotion();
@@ -1061,6 +1096,17 @@ async function startBearScene(
   updateSceneLabel();
   resizeCanvas();
   if (entranceStartedAt !== null) scheduleMotion();
+  if (tauri) {
+    const { core } = tauri;
+    requestAnimationFrame(() => {
+      const preloadMenu = () => {
+        if (!sceneIsVisible() || exitAnimation) return;
+        void core.invoke('preload_pet_menu').catch(error => console.error('预加载桌宠菜单失败', error));
+      };
+      if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(preloadMenu, { timeout: 100 });
+      else window.setTimeout(preloadMenu, 0);
+    });
+  }
   scheduleExitPreload();
   updateIdleScene();
 }

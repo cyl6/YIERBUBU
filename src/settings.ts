@@ -20,6 +20,7 @@ const macosInputStatus = document.querySelector<HTMLParagraphElement>('#macos-in
 const macosInputLabels: Record<MacosInputStatus, { action?: string; detail: string }> = {
   running: { action: '暂停', detail: '桌宠可在后台响应键鼠。' },
   paused: { action: '恢复', detail: '全局键鼠同步已暂停。' },
+  suspended: { action: '关闭同步', detail: '桌宠隐藏、暂停或设置窗口聚焦时会暂时停止键鼠同步。' },
   needsPermission: {
     action: '请求授权',
     detail: '请在系统设置的「隐私与安全性 → 输入监控」中允许 YIERBUBU。若系统提示，请重新打开应用。',
@@ -165,7 +166,8 @@ window.addEventListener('focus', () => {
 });
 
 macosInputAction.addEventListener('click', () => {
-  void updateMacosInput(macosInputState !== 'running');
+  const enabled = macosInputState === 'running' || macosInputState === 'suspended';
+  void updateMacosInput(!enabled);
 });
 
 function preferenceFor(input: EventTarget | null): PreferenceChange | undefined {

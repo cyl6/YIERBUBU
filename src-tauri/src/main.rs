@@ -7,11 +7,14 @@ mod desktop;
 mod dock_menu;
 #[cfg(any(windows, target_os = "macos"))]
 mod pet_input;
+#[cfg(windows)]
+mod webview_suspension;
 
 fn main() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            desktop::focus_existing(app);
+            let existing = app.clone();
+            let _ = app.run_on_main_thread(move || desktop::focus_existing(&existing));
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -28,6 +31,7 @@ fn main() {
             desktop::retry_pet_settings_save,
             desktop::open_pet_settings,
             desktop::open_pet_menu,
+            desktop::preload_pet_menu,
             #[cfg(any(windows, target_os = "macos"))]
             desktop::pet_menu_paused,
             #[cfg(any(windows, target_os = "macos"))]
@@ -36,17 +40,9 @@ fn main() {
             desktop::set_macos_input,
         ])
         .on_window_event(|window, event| {
+            #[cfg(any(windows, target_os = "macos"))]
             if window.label() == "pet-menu" {
-                match event {
-                    tauri::WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    }
-                    tauri::WindowEvent::Focused(false) => {
-                        let _ = window.hide();
-                    }
-                    _ => {}
-                }
+                desktop::on_pet_menu_window_event(window, event);
             }
             if window.label() == "main" {
                 match event {
@@ -86,7 +82,9 @@ fn main() {
             if matches!(event, tauri::RunEvent::Exit) {
                 #[cfg(windows)]
                 if let Some(input) = app.try_state::<pet_input::PetInput>() {
-                    input.stop();
+                    if let Err(error) = input.stop() {
+                        eprintln!("failed to stop Windows background input: {error}");
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 pet_input::macos::stop();

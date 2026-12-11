@@ -46,6 +46,7 @@ thread_local! {
 pub enum InputStatus {
     Running,
     Paused,
+    Suspended,
     NeedsPermission,
     Unavailable,
     Unsupported,
@@ -70,14 +71,15 @@ pub fn request_permission() {
 
 pub fn sync(app: &AppHandle, paused: bool) -> InputStatus {
     let permission = listen_api(c"CGPreflightListenEventAccess");
-    if paused || permission != Some(true) {
+    if paused || !app.state::<Desktop>().input_enabled() || permission != Some(true) {
         if stop() {
             PetAction::Reset.emit(app);
         }
         return match permission {
             None => InputStatus::Unsupported,
             Some(_) if paused => InputStatus::Paused,
-            Some(_) => InputStatus::NeedsPermission,
+            Some(false) => InputStatus::NeedsPermission,
+            Some(true) => InputStatus::Suspended,
         };
     }
 
@@ -184,7 +186,9 @@ unsafe extern "C" fn tap_callback(
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
             state.reset_mouse();
             PetAction::Reset.emit(&state.app);
-            if listen_api(c"CGPreflightListenEventAccess") == Some(true) {
+            if state.app.state::<Desktop>().input_enabled()
+                && listen_api(c"CGPreflightListenEventAccess") == Some(true)
+            {
                 TAP.with_borrow(|tap| {
                     if let Some(tap) = tap.as_ref().filter(|tap| tap.port.is_valid()) {
                         CGEvent::tap_enable(&tap.port, true);
@@ -234,14 +238,14 @@ impl CallbackState {
                     .get()
                     .is_none_or(|last| now.duration_since(last) >= MOUSE_INTERVAL)
                 {
-                    self.flush_mouse(now);
+                    self.flush_mouse(now, false);
                 }
             }
             CGEventType::ScrollWheel
             | CGEventType::LeftMouseDown
             | CGEventType::RightMouseDown
             | CGEventType::OtherMouseDown => {
-                self.flush_mouse(Instant::now());
+                self.flush_mouse(Instant::now(), event_type == CGEventType::ScrollWheel);
             }
             _ => PetAction::Activity.emit(&self.app),
         }
@@ -286,10 +290,10 @@ impl CallbackState {
         .emit(&self.app);
     }
 
-    fn flush_mouse(&self, now: Instant) {
+    fn flush_mouse(&self, now: Instant, scrolled: bool) {
         let (dx, dy) = self.mouse_delta.replace((0.0, 0.0));
         self.last_mouse.set(Some(now));
-        PetAction::Mouse { dx, dy }.emit(&self.app);
+        PetAction::mouse(dx, dy, scrolled).emit(&self.app);
     }
 
     fn reset_mouse(&self) {

@@ -1,7 +1,10 @@
 use std::{fs, io, path::PathBuf, sync::Mutex, time::Duration};
 
 #[cfg(any(windows, target_os = "macos"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 #[cfg(windows)]
 use std::sync::OnceLock;
 
@@ -25,6 +28,8 @@ const SCALE_RANGE: std::ops::RangeInclusive<u16> = 25..=150;
 const OPACITY_RANGE: std::ops::RangeInclusive<u16> = 10..=100;
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(250);
 const SETTINGS_SAVE_FAILED_EVENT: &str = "pet-settings-save-failed";
+#[cfg(any(windows, target_os = "macos"))]
+const PET_MENU_IDLE_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 pub enum Character {
@@ -147,6 +152,8 @@ pub struct Desktop {
     base_size: LogicalSize<f64>,
     settings_window: Mutex<()>,
     #[cfg(any(windows, target_os = "macos"))]
+    pet_menu: PetMenuCache,
+    #[cfg(any(windows, target_os = "macos"))]
     visible: AtomicBool,
     #[cfg(any(windows, target_os = "macos"))]
     paused: AtomicBool,
@@ -156,6 +163,8 @@ pub struct Desktop {
     settings_focused: AtomicBool,
     #[cfg(windows)]
     tray_items: OnceLock<TrayItems>,
+    #[cfg(windows)]
+    webview_suspension: crate::webview_suspension::WebviewSuspension,
 }
 
 impl Desktop {
@@ -168,23 +177,92 @@ impl Desktop {
     }
 
     #[cfg(any(windows, target_os = "macos"))]
+    fn show_pet_window(&self, window: &WebviewWindow) -> tauri::Result<()> {
+        window.show()?;
+        #[cfg(windows)]
+        self.webview_suspension.resume(window);
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn sync_pet_menu_idle(&self, app: &AppHandle) {
+        let reason = if !self.visible.load(Ordering::Relaxed) {
+            Some(PetMenuIdleReason::Hidden)
+        } else if self.paused.load(Ordering::Relaxed) {
+            Some(PetMenuIdleReason::Paused)
+        } else {
+            None
+        };
+        self.pet_menu.set_idle(app, reason);
+        #[cfg(windows)]
+        if reason != Some(PetMenuIdleReason::Paused) {
+            if let Some(window) = app.get_webview_window("main") {
+                self.webview_suspension.set_visible_pause(&window, false);
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn input_enabled(&self) -> bool {
-        self.visible.load(Ordering::Relaxed)
-            && !self.paused.load(Ordering::Relaxed)
-            && !self.settings_focused.load(Ordering::Relaxed)
+        self.window_state().input_enabled
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn emit_window_state(&self, app: &AppHandle) {
+        let _ = app.emit_to("main", "pet-window-state", self.window_state());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn sync_native_input(&self, app: &AppHandle) {
+        #[cfg(windows)]
+        if let Err(error) = app.state::<crate::pet_input::PetInput>().sync(
+            app,
+            self.input_enabled(),
+            || self.emit_window_state(app),
+        ) {
+            eprintln!("failed to update Windows background input: {error}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let paused = self.file.lock().unwrap().saved.macos_input_paused;
+            macos::sync(app, paused);
+            self.emit_window_state(app);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn window_state(&self) -> PetWindowState {
+        let visible = self.visible.load(Ordering::Relaxed);
+        PetWindowState {
+            visible,
+            input_enabled: visible
+                && !self.paused.load(Ordering::Relaxed)
+                && !self.settings_focused.load(Ordering::Relaxed),
+        }
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    fn input_enabled(&self) -> bool {
-        true
+    fn window_state(&self) -> PetWindowState {
+        PetWindowState {
+            visible: true,
+            input_enabled: true,
+        }
     }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PetWindowState {
+    visible: bool,
+    input_enabled: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PetSettings {
     preferences: Preferences,
-    input_enabled: bool,
+    #[serde(flatten)]
+    window_state: PetWindowState,
     autostart: bool,
     save_failed: bool,
     #[cfg(target_os = "macos")]
@@ -204,7 +282,7 @@ pub fn get_pet_settings(app: AppHandle, desktop: State<'_, Desktop>) -> PetSetti
     };
     PetSettings {
         preferences,
-        input_enabled: desktop.input_enabled(),
+        window_state: desktop.window_state(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         save_failed,
         #[cfg(target_os = "macos")]
@@ -375,7 +453,7 @@ fn tray_owner(tray: &TrayIcon) -> tauri::Result<windows::Win32::Foundation::HWND
 pub fn set_settings_focus(app: &AppHandle, focused: bool) {
     let desktop = app.state::<Desktop>();
     if desktop.settings_focused.swap(focused, Ordering::Relaxed) != focused {
-        let _ = app.emit_to("main", "pet-input-enabled", desktop.input_enabled());
+        desktop.sync_native_input(app);
     }
 }
 
@@ -391,12 +469,12 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let file = SettingsFile::load(app.path().app_config_dir()?.join("desktop.json"));
     let initial = file.saved.preferences;
     let position = file.saved.position;
-    #[cfg(target_os = "macos")]
-    let macos_input_paused = file.saved.macos_input_paused;
     app.manage(Desktop {
         file: Mutex::new(file),
         base_size: LogicalSize::new(config.width, config.height),
         settings_window: Mutex::new(()),
+        #[cfg(any(windows, target_os = "macos"))]
+        pet_menu: PetMenuCache::default(),
         #[cfg(any(windows, target_os = "macos"))]
         visible: AtomicBool::new(true),
         #[cfg(any(windows, target_os = "macos"))]
@@ -407,7 +485,11 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         settings_focused: AtomicBool::new(false),
         #[cfg(windows)]
         tray_items: OnceLock::new(),
+        #[cfg(windows)]
+        webview_suspension: Default::default(),
     });
+    #[cfg(windows)]
+    app.manage(crate::pet_input::PetInput::default());
 
     let size = app.state::<Desktop>().size(initial.scale);
     config.width = size.width;
@@ -453,32 +535,11 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(windows)]
     setup_tray(app, &tray)?;
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let config = app
-            .config()
-            .app
-            .windows
-            .iter()
-            .find(|w| w.label == "pet-menu")
-            .expect("pet menu config");
-        let builder = WebviewWindowBuilder::from_config(app, config)?;
-        #[cfg(windows)]
-        let builder = builder.owner(&window)?;
-        builder.build()?;
-    }
     #[cfg(target_os = "macos")]
     crate::dock_menu::install(app.handle());
     window.show()?;
-    #[cfg(windows)]
-    match crate::pet_input::PetInput::start(app.handle().clone()) {
-        Ok(input) => {
-            app.manage(input);
-        }
-        Err(error) => eprintln!("failed to start Windows background input: {error}"),
-    }
-    #[cfg(target_os = "macos")]
-    macos::sync(app.handle(), macos_input_paused);
+    #[cfg(any(windows, target_os = "macos"))]
+    app.state::<Desktop>().sync_native_input(app.handle());
     if let Ok(position) = window.outer_position() {
         remember_position(app.handle(), position);
     }
@@ -693,12 +754,17 @@ fn setup_tray(app: &App, tray: &TrayIcon) -> tauri::Result<()> {
 #[cfg(any(windows, target_os = "macos"))]
 fn set_visible(window: &WebviewWindow, desktop: &Desktop, visible: bool) -> tauri::Result<()> {
     if visible {
-        window.show()?;
+        desktop.show_pet_window(window)?;
     } else {
         window.hide()?;
     }
     desktop.visible.store(visible, Ordering::Relaxed);
-    let _ = window.emit("pet-input-enabled", desktop.input_enabled());
+    desktop.sync_pet_menu_idle(window.app_handle());
+    desktop.sync_native_input(window.app_handle());
+    #[cfg(windows)]
+    if !visible {
+        desktop.webview_suspension.after_hide(window);
+    }
     #[cfg(windows)]
     if let Some(items) = desktop.tray_items.get() {
         items.visibility.set_text(if visible {
@@ -730,8 +796,12 @@ pub fn run_menu_action(app: &AppHandle, action: MenuAction) -> Result<(), String
     if matches!(action, MenuAction::Quit) {
         static EXITING: AtomicBool = AtomicBool::new(false);
         if !EXITING.swap(true, Ordering::Relaxed) {
+            let desktop = app.state::<Desktop>();
+            desktop.pet_menu.set_idle(app, None);
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
+                #[cfg(windows)]
+                desktop.webview_suspension.set_visible_pause(&window, false);
+                let _ = desktop.show_pet_window(&window);
                 let _ = window.emit("pet-exit", ());
             }
             let handle = app.clone();
@@ -760,7 +830,8 @@ pub fn run_menu_action(app: &AppHandle, action: MenuAction) -> Result<(), String
             MenuAction::Pause | MenuAction::Resume => {
                 let paused = matches!(action, MenuAction::Pause);
                 desktop.paused.store(paused, Ordering::Relaxed);
-                let _ = window.emit("pet-input-enabled", desktop.input_enabled());
+                desktop.sync_pet_menu_idle(app);
+                desktop.sync_native_input(app);
                 #[cfg(windows)]
                 if let Some(items) = desktop.tray_items.get() {
                     items.pause.set_text(if paused {
@@ -796,67 +867,241 @@ pub fn run_menu_action(app: &AppHandle, action: MenuAction) -> Result<(), String
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+#[derive(Default)]
+struct PetMenuCache {
+    operation: Mutex<()>,
+    idle: Mutex<Option<PetMenuIdle>>,
+    destroyed: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PetMenuIdleReason {
+    Paused,
+    Hidden,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+struct PetMenuIdle {
+    reason: PetMenuIdleReason,
+    deadline: Instant,
+    timer: async_runtime::JoinHandle<()>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl PetMenuCache {
+    fn set_idle(&self, app: &AppHandle, reason: Option<PetMenuIdleReason>) {
+        let mut idle = self.idle.lock().unwrap();
+        if idle.as_ref().map(|state| state.reason) == reason {
+            return;
+        }
+        if let Some(previous) = idle.take() {
+            previous.timer.abort();
+        }
+        let Some(reason) = reason else {
+            return;
+        };
+        let deadline = Instant::now() + PET_MENU_IDLE_GRACE;
+        let app = app.clone();
+        let timer = async_runtime::spawn(async move {
+            sleep_until(deadline).await;
+            release_idle_resources_if_due(&app);
+        });
+        *idle = Some(PetMenuIdle {
+            reason,
+            deadline,
+            timer,
+        });
+    }
+
+    fn reclaim_reason(&self) -> Option<PetMenuIdleReason> {
+        self.idle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|state| Instant::now() >= state.deadline)
+            .map(|state| state.reason)
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn release_idle_resources_if_due(app: &AppHandle) {
+    if app.state::<Desktop>().pet_menu.reclaim_reason().is_none() {
+        return;
+    }
+    let app = app.clone();
+    async_runtime::spawn_blocking(move || {
+        let desktop = app.state::<Desktop>();
+        // Reopening uses the same lock and waits until Tauri releases the menu label.
+        let _operation = desktop.pet_menu.operation.lock().unwrap();
+        let (destroyed, wait) = mpsc::channel();
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            if let Err(error) = release_idle_resources(&handle, destroyed) {
+                eprintln!("failed to release idle desktop pet resources: {error}");
+            }
+        }) {
+            eprintln!("failed to access the idle pet menu: {error}");
+            return;
+        }
+        let _ = wait.recv();
+    });
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn release_idle_resources(app: &AppHandle, destroyed: mpsc::Sender<()>) -> tauri::Result<()> {
+    let desktop = app.state::<Desktop>();
+    // A show action may have cancelled or replaced the idle period while this job was queued.
+    let Some(reason) = desktop.pet_menu.reclaim_reason() else {
+        return Ok(());
+    };
+    let Some(main) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    match reason {
+        PetMenuIdleReason::Paused => {
+            if !main.is_visible()? || main.is_minimized()? {
+                return Ok(());
+            }
+            #[cfg(windows)]
+            desktop.webview_suspension.set_visible_pause(&main, true);
+        }
+        PetMenuIdleReason::Hidden => {
+            if main.is_visible()? {
+                return Ok(());
+            }
+        }
+    }
+    let Some(menu) = app.get_webview_window("pet-menu") else {
+        return Ok(());
+    };
+    if !menu.is_visible()? {
+        *desktop.pet_menu.destroyed.lock().unwrap() = Some(destroyed);
+        if let Err(error) = menu.destroy() {
+            desktop.pet_menu.destroyed.lock().unwrap().take();
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn on_pet_menu_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let app = window.app_handle();
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => api.prevent_close(),
+        tauri::WindowEvent::Focused(false) => {}
+        tauri::WindowEvent::Destroyed => {
+            let desktop = app.state::<Desktop>();
+            if let Some(destroyed) = desktop.pet_menu.destroyed.lock().unwrap().take() {
+                let _ = destroyed.send(());
+            }
+            return;
+        }
+        _ => return,
+    }
+    if window.hide().is_ok() {
+        release_idle_resources_if_due(app);
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 #[tauri::command]
-pub fn open_pet_menu(window: WebviewWindow, x: f64, y: f64) -> Result<(), String> {
+pub async fn open_pet_menu(window: WebviewWindow, x: f64, y: f64) -> Result<(), String> {
+    load_pet_menu(window, Some((x, y))).await
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[tauri::command]
+pub async fn preload_pet_menu(window: WebviewWindow) -> Result<(), String> {
+    load_pet_menu(window, None).await
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+async fn load_pet_menu(window: WebviewWindow, anchor: Option<(f64, f64)>) -> Result<(), String> {
     if window.label() != "main" {
         return Err("请从桌宠打开菜单".into());
     }
-    let menu = window
-        .get_webview_window("pet-menu")
-        .ok_or("找不到桌宠菜单")?;
-    let place = || -> tauri::Result<()> {
-        use tauri::LogicalPosition;
-        let scale = window.scale_factor()?;
-        let origin = window.inner_position()?.to_logical::<f64>(scale);
-        let anchor = LogicalPosition::new(origin.x + x, origin.y + y);
+    async_runtime::spawn_blocking(move || prepare_pet_menu(&window, anchor))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
 
-        // Windows locates monitors in physical pixels; CoreGraphics uses screen points.
-        #[cfg(windows)]
-        let point = anchor.to_physical::<f64>(scale);
-        #[cfg(target_os = "macos")]
-        let point = anchor;
+#[cfg(any(windows, target_os = "macos"))]
+fn prepare_pet_menu(window: &WebviewWindow, anchor: Option<(f64, f64)>) -> tauri::Result<()> {
+    use tauri::LogicalPosition;
 
-        let mut left = point.x;
-        let mut top = point.y;
-        if let Some(monitor) = window
-            .monitor_from_point(left, top)?
-            .or(window.current_monitor()?)
-        {
-            let config = window
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|w| w.label == "pet-menu")
-                .unwrap();
-            let area = monitor.work_area();
-            let dpi = monitor.scale_factor();
-            #[cfg(windows)]
-            let (start, span, size) = (
-                area.position.cast::<f64>(),
-                area.size.cast::<f64>(),
-                LogicalSize::new(config.width, config.height).to_physical::<f64>(dpi),
-            );
-            #[cfg(target_os = "macos")]
-            let (start, span, size) = (
-                area.position.to_logical::<f64>(dpi),
-                area.size.to_logical::<f64>(dpi),
-                LogicalSize::new(config.width, config.height),
-            );
-            left = fit_menu_axis(left, size.width, start.x, span.width);
-            top = fit_menu_axis(top, size.height, start.y, span.height);
-        }
+    let app = window.app_handle();
+    let desktop = app.state::<Desktop>();
+    let _operation = desktop.pet_menu.operation.lock().unwrap();
+    if !window.is_visible()? || (anchor.is_none() && desktop.pet_menu.reclaim_reason().is_some()) {
+        return Ok(());
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "pet-menu")
+        .expect("pet menu is configured");
+    let menu = if let Some(menu) = app.get_webview_window("pet-menu") {
+        menu
+    } else {
+        let builder = WebviewWindowBuilder::from_config(app, config)?;
         #[cfg(windows)]
-        menu.set_position(PhysicalPosition::new(
-            left.round() as i32,
-            top.round() as i32,
-        ))?;
-        #[cfg(target_os = "macos")]
-        menu.set_position(LogicalPosition::new(left, top))?;
-        menu.show()?;
-        menu.set_focus()
+        let builder = builder.owner(window)?;
+        builder.build()?
     };
-    place().map_err(|e| e.to_string())
+
+    let Some((x, y)) = anchor else {
+        return Ok(());
+    };
+    if !window.is_visible()? {
+        return Ok(());
+    }
+    let scale = window.scale_factor()?;
+    let origin = window.inner_position()?.to_logical::<f64>(scale);
+    let anchor = LogicalPosition::new(origin.x + x, origin.y + y);
+
+    // Windows locates monitors in physical pixels; CoreGraphics uses screen points.
+    #[cfg(windows)]
+    let point = anchor.to_physical::<f64>(scale);
+    #[cfg(target_os = "macos")]
+    let point = anchor;
+
+    let mut left = point.x;
+    let mut top = point.y;
+    if let Some(monitor) = window
+        .monitor_from_point(left, top)?
+        .or(window.current_monitor()?)
+    {
+        let area = monitor.work_area();
+        let dpi = monitor.scale_factor();
+        #[cfg(windows)]
+        let (start, span, size) = (
+            area.position.cast::<f64>(),
+            area.size.cast::<f64>(),
+            LogicalSize::new(config.width, config.height).to_physical::<f64>(dpi),
+        );
+        #[cfg(target_os = "macos")]
+        let (start, span, size) = (
+            area.position.to_logical::<f64>(dpi),
+            area.size.to_logical::<f64>(dpi),
+            LogicalSize::new(config.width, config.height),
+        );
+        left = fit_menu_axis(left, size.width, start.x, span.width);
+        top = fit_menu_axis(top, size.height, start.y, span.height);
+    }
+    #[cfg(windows)]
+    menu.set_position(PhysicalPosition::new(
+        left.round() as i32,
+        top.round() as i32,
+    ))?;
+    #[cfg(target_os = "macos")]
+    menu.set_position(LogicalPosition::new(left, top))?;
+    menu.show()?;
+    menu.set_focus()
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -876,6 +1121,10 @@ pub async fn open_pet_menu(app: AppHandle) -> Result<(), String> {
     open_pet_settings(app).await
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+#[tauri::command]
+pub fn preload_pet_menu() {}
+
 #[cfg(any(windows, target_os = "macos"))]
 #[tauri::command]
 pub fn pet_menu_paused(desktop: State<'_, Desktop>) -> bool {
@@ -889,10 +1138,10 @@ pub fn close_pet_menu(window: WebviewWindow, action: Option<MenuAction>) -> Resu
         return Err("请从桌宠菜单操作".into());
     }
     window.hide().map_err(|e| e.to_string())?;
-    if let Some(action) = action {
-        run_menu_action(window.app_handle(), action)?;
-    }
-    Ok(())
+    let app = window.app_handle();
+    let result = action.map_or(Ok(()), |action| run_menu_action(app, action));
+    release_idle_resources_if_due(app);
+    result
 }
 
 #[cfg(test)]

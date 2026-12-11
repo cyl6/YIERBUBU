@@ -14,24 +14,26 @@ use windows::{
         Devices::HumanInterfaceDevice::{
             HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
         },
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, POINT, WPARAM},
         System::Threading::GetCurrentThreadId,
         UI::{
             Input::{
                 GetRawInputData,
                 KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX, VK_NUMLOCK, VK_SHIFT},
                 RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
-                RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RAWMOUSE, RIDEV_DEVNOTIFY,
-                RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+                RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RAWKEYBOARD,
+                RAWMOUSE, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
+                RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-                GetSystemMetrics, KillTimer, PostThreadMessageW, SetTimer, GIDC_REMOVAL,
+                GetCursorPos, GetSystemMetrics, KillTimer, PostThreadMessageW, SetTimer, GIDC_REMOVAL,
                 HWND_MESSAGE, MSG, RIM_INPUTSINK, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
                 RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_HWHEEL,
                 RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
                 RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-                WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT, WM_TIMER,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT,
+                WM_TIMER,
             },
         },
     },
@@ -50,14 +52,67 @@ const MOUSE_ACTIVATE: u32 = RI_MOUSE_LEFT_BUTTON_DOWN
     | RI_MOUSE_WHEEL
     | RI_MOUSE_HWHEEL;
 
+#[derive(Default)]
 pub struct PetInput {
-    thread_id: u32,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    subscription: Mutex<Option<Subscription>>,
 }
 
 impl PetInput {
-    pub fn start(app: AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn sync(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+        publish_state: impl FnOnce(),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut subscription = self.subscription.lock().unwrap();
+        let dispatch = if !enabled {
+            Self::stop_subscription(&mut subscription).map(|()| None).map_err(Into::into)
+        } else if subscription.as_ref().is_none_or(|input| input.worker.is_finished()) {
+            Subscription::start(app.clone()).map(|(input, dispatch)| {
+                *subscription = Some(input);
+                Some(dispatch)
+            })
+        } else {
+            Ok(None)
+        };
+        publish_state();
+        // Raw Input can queue as soon as registration succeeds. Deliver the new window state first.
+        if let Some(dispatch) = dispatch? {
+            dispatch.send(())?;
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) -> windows::core::Result<()> {
+        Self::stop_subscription(&mut self.subscription.lock().unwrap())
+    }
+
+    fn stop_subscription(subscription: &mut Option<Subscription>) -> windows::core::Result<()> {
+        let Some(input) = subscription.as_ref() else {
+            return Ok(());
+        };
+        if !input.worker.is_finished() {
+            let posted = unsafe { PostThreadMessageW(input.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            if !input.worker.is_finished() {
+                posted?;
+            }
+        }
+        if let Some(input) = subscription.take() {
+            let _ = input.worker.join();
+        }
+        Ok(())
+    }
+}
+
+struct Subscription {
+    thread_id: u32,
+    worker: JoinHandle<()>,
+}
+
+impl Subscription {
+    fn start(app: AppHandle) -> Result<(Self, mpsc::Sender<()>), Box<dyn std::error::Error>> {
         let (ready, started) = mpsc::sync_channel(1);
+        let (start_dispatch, dispatch) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("pet-input".into())
             .spawn(move || {
@@ -84,33 +139,18 @@ impl PetInput {
                         return;
                     }
                 };
-                let devices = |target, flags| {
-                    [HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE].map(|usage| {
-                        RAWINPUTDEVICE {
-                            usUsagePage: HID_USAGE_PAGE_GENERIC,
-                            usUsage: usage,
-                            dwFlags: flags,
-                            hwndTarget: target,
-                        }
-                    })
-                };
-                let size = size_of::<RAWINPUTDEVICE>() as u32;
-                let registration = unsafe {
-                    RegisterRawInputDevices(
-                        &devices(window, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY),
-                        size,
-                    )
-                };
-                match registration {
+                let mut cursor = POINT::default();
+                let cursor = unsafe { GetCursorPos(&mut cursor) }.ok().map(|()| cursor);
+                match register_devices(window, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY) {
                     Ok(()) => {
                         let thread_id = unsafe { GetCurrentThreadId() };
-                        if ready.send(Ok(thread_id)).is_ok() {
+                        if ready.send(Ok(thread_id)).is_ok() && dispatch.recv().is_ok() {
                             let desktop = app.state::<Desktop>();
-                            InputState::new(app.clone(), window).run(&desktop);
+                            InputState::new(app.clone(), window, cursor).run(&desktop);
                         }
-                        let _ = unsafe {
-                            RegisterRawInputDevices(&devices(HWND::default(), RIDEV_REMOVE), size)
-                        };
+                        if let Err(error) = register_devices(HWND::default(), RIDEV_REMOVE) {
+                            eprintln!("failed to unregister Windows background input: {error}");
+                        }
                     }
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -118,22 +158,22 @@ impl PetInput {
                 }
                 let _ = unsafe { DestroyWindow(window) };
             })?;
-        Ok(Self {
+        let subscription = Self {
             thread_id: started.recv()??,
-            worker: Mutex::new(Some(worker)),
-        })
+            worker,
+        };
+        Ok((subscription, start_dispatch))
     }
+}
 
-    pub fn stop(&self) {
-        let worker = self.worker.lock().unwrap().take();
-        if let Some(worker) = worker {
-            if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
-                || worker.is_finished()
-            {
-                let _ = worker.join();
-            }
-        }
-    }
+fn register_devices(target: HWND, flags: RAWINPUTDEVICE_FLAGS) -> windows::core::Result<()> {
+    let devices = [HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE].map(|usage| RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: usage,
+        dwFlags: flags,
+        hwndTarget: target,
+    });
+    unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
 struct InputState {
@@ -143,10 +183,11 @@ struct InputState {
     last_mouse: Option<Instant>,
     mouse_timer: bool,
     absolute_positions: HashMap<usize, (i32, i32)>,
+    initial_cursor: Option<POINT>,
 }
 
 impl InputState {
-    fn new(app: AppHandle, window: HWND) -> Self {
+    fn new(app: AppHandle, window: HWND, initial_cursor: Option<POINT>) -> Self {
         Self {
             app,
             window,
@@ -154,6 +195,7 @@ impl InputState {
             last_mouse: None,
             mouse_timer: false,
             absolute_positions: HashMap::new(),
+            initial_cursor,
         }
     }
 
@@ -197,7 +239,7 @@ impl InputState {
                 }
                 WM_TIMER if message.wParam.0 == MOUSE_TIMER && self.mouse_timer => {
                     if desktop.input_enabled() {
-                        self.flush_mouse();
+                        self.flush_mouse(false);
                     } else {
                         self.reset_mouse();
                     }
@@ -312,7 +354,7 @@ impl InputState {
                     .last_mouse
                     .is_none_or(|last| last.elapsed() >= MOUSE_INTERVAL))
         {
-            self.flush_mouse();
+            self.flush_mouse(flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0);
         } else if moved {
             if !self.mouse_timer {
                 self.mouse_timer = unsafe {
@@ -324,7 +366,7 @@ impl InputState {
                     )
                 } != 0;
                 if !self.mouse_timer {
-                    self.flush_mouse();
+                    self.flush_mouse(false);
                 }
             }
         } else if flags != 0 {
@@ -335,21 +377,38 @@ impl InputState {
     fn mouse_movement(&mut self, device: usize, mouse: &RAWMOUSE) -> (f64, f64) {
         let (x, y) = (mouse.lLastX, mouse.lLastY);
         if mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0 {
+            if x != 0 || y != 0 {
+                self.initial_cursor = None;
+            }
             return (f64::from(x), f64::from(y));
         }
-        let Some((previous_x, previous_y)) = self.absolute_positions.insert(device, (x, y)) else {
-            return (0.0, 0.0);
-        };
-        let (width_metric, height_metric) = if mouse.usFlags.0 & MOUSE_VIRTUAL_DESKTOP.0 != 0 {
+        let previous = self.absolute_positions.insert(device, (x, y));
+        let virtual_desktop = mouse.usFlags.0 & MOUSE_VIRTUAL_DESKTOP.0 != 0;
+        let (width_metric, height_metric) = if virtual_desktop {
             (SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN)
         } else {
             (SM_CXSCREEN, SM_CYSCREEN)
         };
         let width = f64::from(unsafe { GetSystemMetrics(width_metric) });
         let height = f64::from(unsafe { GetSystemMetrics(height_metric) });
+        if let Some((previous_x, previous_y)) = previous {
+            return (
+                (f64::from(x) - f64::from(previous_x)) * width / 65535.0,
+                (f64::from(y) - f64::from(previous_y)) * height / 65535.0,
+            );
+        }
+        // A newly registered absolute device has no previous report. Use the cursor at registration.
+        let Some(cursor) = self.initial_cursor.take() else {
+            return (0.0, 0.0);
+        };
+        let (left, top) = if virtual_desktop {
+            unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) }
+        } else {
+            (0, 0)
+        };
         (
-            (f64::from(x) - f64::from(previous_x)) * width / 65535.0,
-            (f64::from(y) - f64::from(previous_y)) * height / 65535.0,
+            (f64::from(x) * (width - 1.0) / 65535.0).round() - (f64::from(cursor.x) - f64::from(left)),
+            (f64::from(y) * (height - 1.0) / 65535.0).round() - (f64::from(cursor.y) - f64::from(top)),
         )
     }
 
@@ -357,11 +416,11 @@ impl InputState {
         action.emit(&self.app);
     }
 
-    fn flush_mouse(&mut self) {
+    fn flush_mouse(&mut self, scrolled: bool) {
         self.cancel_mouse_timer();
         let (dx, dy) = std::mem::take(&mut self.mouse_delta);
         self.last_mouse = Some(Instant::now());
-        self.send(PetAction::Mouse { dx, dy });
+        self.send(PetAction::mouse(dx, dy, scrolled));
     }
 
     fn reset_mouse(&mut self) {
@@ -369,6 +428,7 @@ impl InputState {
         self.mouse_delta = (0.0, 0.0);
         self.last_mouse = None;
         self.absolute_positions.clear();
+        self.initial_cursor = None;
     }
 
     fn cancel_mouse_timer(&mut self) {

@@ -20,15 +20,19 @@ export type PreferenceChange =
     }[keyof PetPreferences]
   | { kind: 'autostart'; value: boolean };
 
-export interface PetSettings {
-  preferences: PetPreferences;
+export interface PetWindowState {
+  visible: boolean;
   inputEnabled: boolean;
+}
+
+export interface PetSettings extends PetWindowState {
+  preferences: PetPreferences;
   autostart: boolean;
   saveFailed: boolean;
   macosInput?: MacosInputStatus;
 }
 
-export type MacosInputStatus = 'running' | 'paused' | 'needsPermission' | 'unavailable' | 'unsupported';
+export type MacosInputStatus = 'running' | 'paused' | 'suspended' | 'needsPermission' | 'unavailable' | 'unsupported';
 
 declare global {
   interface Window {
